@@ -27,6 +27,20 @@ const MAX_FIRST_CHALLENGING_PERIOD = 10 * 24 * 3600; // seconds
 const bridgesWithSuccessfulFraud = new Set(); // bridge_id, never cleared as the loss is permanent
 const failedFraudulentClaims = new Set(); // `${bridge_id}-${type}-${claim_num}` of fraudulent claims that lost
 
+const allowedBridgeAAs = new Set(conf.allowed_bridge_aas || []); // case-sensitive, merged with the bridges flagged is_approved in the db
+
+// anyone can create bridges with arbitrary parameters, only approved ones are watched and acted upon
+function isBridgeApproved(bridge) {
+	if (bridge.is_approved)
+		return true;
+	const ends = [bridge.export_aa, bridge.import_aa].filter(aa => aa);
+	return ends.length > 0 && ends.every(aa => allowedBridgeAAs.has(aa));
+}
+
+function notifyUnapprovedBridge(title, bridge_id, details) {
+	notifications.notifyAdmin(title, `${JSON.stringify(details, null, 2)}\nit is not watched until approved: UPDATE bridges SET is_approved=1 WHERE bridge_id=${bridge_id}; or add its AAs to allowed_bridge_aas`);
+}
+
 const deferred = {}; // network => Set of keys of claims/challenges whose handling is postponed in memory only
 let deferredWaiters = [];
 
@@ -156,6 +170,8 @@ async function handleTransfer(transfer) {
 	if (!BigNumber.isBigNumber(reward))
 		reward = BigNumber.from(reward);
 	const bridge = await getBridge(bridge_id);
+	if (!isBridgeApproved(bridge))
+		return console.log(`will not claim transfer ${txid} on unapproved bridge ${bridge_id}`);
 	const { export_aa, import_aa, export_assistant_aa, import_assistant_aa, home_asset, foreign_asset, stake_asset, home_network, foreign_network, home_asset_decimals, foreign_asset_decimals, home_symbol, foreign_symbol } = bridge;
 	const bCompleteBridge = import_aa && export_aa;
 	if (!bCompleteBridge)
@@ -406,6 +422,8 @@ async function attackClaim(bridge, type, claim_num, claim_txid) {
 		return console.log(`will skip attacking claim ${claim_txid} as watchdog function is off`);
 	if (!conf.bAttack)
 		return console.log(`will skip attacking claim ${claim_txid} as attacking function is off`);
+	if (!isBridgeApproved(bridge))
+		return console.log(`will skip attacking claim ${claim_txid} on unapproved bridge ${bridge.bridge_id}`);
 
 	const { bridge_id, export_aa, import_aa, export_assistant_aa, import_assistant_aa, home_asset, foreign_asset, stake_asset, home_network, foreign_network, home_asset_decimals, foreign_asset_decimals } = bridge;
 	console.log(`will attack ${type} claim ${claim_num} in ${claim_txid} on bridge ${bridge_id}`);
@@ -459,6 +477,8 @@ async function handleNewClaim(bridge, type, claim_num, sender_address, dest_addr
 
 	if (!conf.bWatchdog)
 		return console.log(`will skip claim ${claim_txid} as watchdog function is off`);
+	if (!isBridgeApproved(bridge))
+		return console.log(`will skip claim ${claim_txid} on unapproved bridge ${bridge.bridge_id}`);
 
 	const network = type === 'expatriation' ? bridge.foreign_network : bridge.home_network;
 	const unlock = await mutex.lock(network);
@@ -620,6 +640,8 @@ async function handleNewClaim(bridge, type, claim_num, sender_address, dest_addr
 async function handleChallenge(bridge, type, claim_num, address, stake_on, stake, challenge_txid) {
 	if (!conf.bWatchdog)
 		return console.log(`will skip challenge ${challenge_txid} as watchdog function is off`);
+	if (!isBridgeApproved(bridge))
+		return console.log(`will skip challenge ${challenge_txid} on unapproved bridge ${bridge.bridge_id}`);
 
 	const network = type === 'expatriation' ? bridge.foreign_network : bridge.home_network;
 	const unlock = await mutex.lock(network);
@@ -1100,8 +1122,13 @@ async function handleNewExportAA(export_aa, home_network, home_asset, home_asset
 		const [claim] = await db.query(`SELECT * FROM claims WHERE bridge_id=? AND transfer_id IS NULL LIMIT 1`, [bridge_id]);
 		if (claim)
 			return unlock(`already had at least one invalid claim ${claim.claim_num} on half-complete import-only bridge ${bridge_id}, will not complete the bridge`);
-		await db.query(`UPDATE bridges SET export_aa=?, home_asset_decimals=?, home_symbol=?, foreign_symbol=?, e_v=? WHERE bridge_id=?`, [export_aa, home_asset_decimals, home_symbol, foreign_symbol, version, bridge_id]);
+		// the approval of a half-bridge doesn't cover the other end
+		await db.query(`UPDATE bridges SET export_aa=?, home_asset_decimals=?, home_symbol=?, foreign_symbol=?, e_v=?, is_approved=0 WHERE bridge_id=?`, [export_aa, home_asset_decimals, home_symbol, foreign_symbol, version, bridge_id]);
 		unlock(`completed bridge ${bridge_id} ${home_symbol} ${home_network}->${foreign_network} by adding export AA ${export_aa}`);
+		if (!isBridgeApproved({ export_aa, import_aa })) {
+			notifyUnapprovedBridge(`bridge ${bridge_id} completed with an unapproved export AA`, bridge_id, { export_aa, import_aa, home_symbol, home_network, home_asset, foreign_network, foreign_asset });
+			return false;
+		}
 		if (networkApi[foreign_network])
 			networkApi[foreign_network].startWatchingImportAA(import_aa);
 		networkApi[home_network].startWatchingExportAA(export_aa);
@@ -1110,7 +1137,7 @@ async function handleNewExportAA(export_aa, home_network, home_asset, home_asset
 	const params = [export_aa, home_network, home_asset, home_asset_decimals, home_symbol, foreign_network, foreign_asset, foreign_symbol, version, '', '', ''];
 	await db.query(`INSERT INTO bridges (export_aa, home_network, home_asset, home_asset_decimals, home_symbol, foreign_network, foreign_asset, foreign_symbol, e_v, i_v, ea_v, ia_v) VALUES (${Array(params.length).fill('?').join(', ')})`, params);
 	unlock(`created a new half-bridge ${export_aa} ${home_symbol} ${home_network}->${foreign_network} with only export end`);
-	return true;
+	return isBridgeApproved({ export_aa });
 }
 
 
@@ -1143,8 +1170,13 @@ async function handleNewImportAA(import_aa, home_network, home_asset, foreign_ne
 		const [claim] = await db.query(`SELECT * FROM claims WHERE bridge_id=? AND transfer_id IS NULL LIMIT 1`, [bridge_id]);
 		if (claim)
 			return unlock(`already had at least one invalid claim ${claim.claim_num} on half-complete export-only bridge ${bridge_id}, will not complete the bridge`);
-		await db.query(`UPDATE bridges SET import_aa=?, foreign_asset_decimals=?, stake_asset=?, home_symbol=?, foreign_symbol=?, i_v=? WHERE bridge_id=?`, [import_aa, foreign_asset_decimals, stake_asset, home_symbol, foreign_symbol, version, bridge_id]);
+		// the approval of a half-bridge doesn't cover the other end
+		await db.query(`UPDATE bridges SET import_aa=?, foreign_asset_decimals=?, stake_asset=?, home_symbol=?, foreign_symbol=?, i_v=?, is_approved=0 WHERE bridge_id=?`, [import_aa, foreign_asset_decimals, stake_asset, home_symbol, foreign_symbol, version, bridge_id]);
 		unlock(`completed bridge ${bridge_id} ${import_aa} ${foreign_symbol} ${home_network}->${foreign_network} by adding import AA ${import_aa}`);
+		if (!isBridgeApproved({ export_aa, import_aa })) {
+			notifyUnapprovedBridge(`bridge ${bridge_id} completed with an unapproved import AA`, bridge_id, { export_aa, import_aa, foreign_symbol, home_network, home_asset, foreign_network, foreign_asset, stake_asset });
+			return false;
+		}
 		networkApi[foreign_network].startWatchingImportAA(import_aa);
 		if (networkApi[home_network])
 			networkApi[home_network].startWatchingExportAA(export_aa);
@@ -1153,7 +1185,7 @@ async function handleNewImportAA(import_aa, home_network, home_asset, foreign_ne
 	const params = [import_aa, home_network, home_asset, home_symbol, foreign_network, foreign_asset, foreign_asset_decimals, foreign_symbol, stake_asset, '', version, '', ''];
 	await db.query(`INSERT INTO bridges (import_aa, home_network, home_asset, home_symbol, foreign_network, foreign_asset, foreign_asset_decimals, foreign_symbol, stake_asset, e_v, i_v, ea_v, ia_v) VALUES (${Array(params.length).fill('?').join(', ')})`, params);
 	unlock(`created a new half-bridge ${import_aa} ${foreign_symbol} ${home_network}->${foreign_network} with only import end`);
-	return true;
+	return isBridgeApproved({ import_aa });
 }
 
 async function handleNewAssistantAA(side, assistant_aa, bridge_aa, network, manager, assistant_shares_asset, assistant_shares_symbol, version) {
@@ -1168,7 +1200,7 @@ async function handleNewAssistantAA(side, assistant_aa, bridge_aa, network, mana
 		await db.query(`UPDATE bridges SET ${side}_assistant_aa=?, ${side === 'export' ? 'ea_v' : 'ia_v'}=? WHERE bridge_id=?`, [assistant_aa, version, bridge_id]);
 	await db.query(`INSERT ${db.getIgnore()} INTO pooled_assistants (assistant_aa, bridge_id, bridge_aa, network, side, manager, shares_asset, shares_symbol, \`version\`) VALUES(?, ?,?, ?,?,?, ?,?, ?)`, [assistant_aa, bridge_id, bridge_aa, network, side, manager, assistant_shares_asset, assistant_shares_symbol, version]);
 	unlock();
-	return meIsManager;
+	return meIsManager && isBridgeApproved(bridge);
 }
 
 async function populatePooledAssistantsTable() {
@@ -1238,11 +1270,13 @@ async function updateMaxAmounts() {
 		CROSS JOIN bridges USING(bridge_id)
 		WHERE claimant_address IN(${claimants.map(db.escape).join(', ')})`);*/
 	const bridges = await db.query("SELECT * FROM bridges WHERE import_aa IS NOT NULL AND export_aa IS NOT NULL");
-	for (let { bridge_id, import_aa, stake_asset, home_asset, foreign_asset, home_asset_decimals, foreign_asset_decimals, home_network, foreign_network } of bridges) {
+	for (let { bridge_id, is_approved, import_aa, export_aa, stake_asset, home_asset, foreign_asset, home_asset_decimals, foreign_asset_decimals, home_network, foreign_network } of bridges) {
 		if (!networkApi[home_network] || !networkApi[foreign_network]) {
 			console.log(`updateMaxAmounts: skipping bridge ${bridge_id} ${home_network}->${foreign_network} as one of networks is not available`);
 			continue;
 		}
+		if (!isBridgeApproved({ is_approved, import_aa, export_aa }))
+			continue;
 		for (let claimant_address of claimants) {
 			if (networkApi[home_network] && networkApi[home_network].isValidAddress(claimant_address)) {
 				const type = 'repatriation';
@@ -1305,6 +1339,8 @@ async function restartNetwork(network) {
 	const bridges = await db.query("SELECT * FROM bridges WHERE home_network=? OR foreign_network=?", [network, network]);
 	for (let bridge of bridges) {
 		const { bridge_id, home_network, export_aa, export_assistant_aa, foreign_network, import_aa, import_assistant_aa } = bridge;
+		if (!isBridgeApproved(bridge))
+			continue;
 		if (export_aa && home_network === network)
 			networkApi[home_network].startWatchingExportAA(export_aa);
 		if (import_aa && foreign_network === network)
@@ -1371,6 +1407,10 @@ async function start() {
 		const { bridge_id, home_network, export_aa, export_assistant_aa, foreign_network, import_aa, import_assistant_aa } = bridge;
 		if (!networkApi[home_network] || !networkApi[foreign_network]) {
 			console.log(`skipping bridge ${bridge_id} ${home_network}->${foreign_network} as one of networks is not available`);
+			continue;
+		}
+		if (!isBridgeApproved(bridge)) {
+			console.log(`skipping unapproved bridge ${bridge_id} ${home_network}->${foreign_network}`);
 			continue;
 		}
 		if (export_aa)
@@ -1454,6 +1494,7 @@ Object.assign(module.exports, {
 	networkApi,
 	getBridge,
 	getBridgeByAddress,
+	isBridgeApproved,
 	addTransfer,
 	removeTransfer,
 	handleNewClaim,

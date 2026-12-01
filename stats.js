@@ -4,7 +4,7 @@ const { ethers } = require("ethers");
 const db = require('ocore/db.js');
 const dag = require('aabot/dag.js');
 
-const { networkApi } = require('./transfers.js');
+const { networkApi, isBridgeApproved } = require('./transfers.js');
 const { fetchExchangeRateInUSD } = require('./prices.js');
 const { wait, asyncCallWithTimeout } = require('./utils.js');
 const erc20Json = require('./evm/build/contracts/ERC20.json');
@@ -20,7 +20,7 @@ async function calcTransferredAmounts() {
 	let total = 0;
 	let bExportsIncomplete = false;
 	let bImportsIncomplete = false;
-	const bridges = await db.query("SELECT * FROM bridges WHERE import_aa IS NOT NULL AND export_aa IS NOT NULL");
+	const bridges = (await db.query("SELECT * FROM bridges WHERE import_aa IS NOT NULL AND export_aa IS NOT NULL")).filter(isBridgeApproved);
 	for (let bridge of bridges) {
 		const { bridge_id, home_symbol, home_asset, foreign_asset, home_network, foreign_network, export_aa, import_aa, home_asset_decimals, foreign_asset_decimals } = bridge;
 		console.log(`getting transferred amounts for bridge ${home_symbol} ${home_network}->${foreign_network}`);

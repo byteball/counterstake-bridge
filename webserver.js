@@ -8,7 +8,7 @@ const bodyParser = require('koa-bodyparser');
 
 const conf = require('ocore/conf.js');
 const db = require('ocore/db.js');
-const { networkApi, getActiveClaimants, getMaxAmounts } = require('./transfers.js');
+const { networkApi, getActiveClaimants, getMaxAmounts, isBridgeApproved } = require('./transfers.js');
 const { ethers } = require("ethers");
 const { mailerliteController } = require('./mailerlite.js');
 const { fetchExchangeRateInUSD } = require('./prices.js');
@@ -42,6 +42,7 @@ router.get('/bridges', async (ctx) => {
 	
 	const networks = Object.keys(networkApi);
 	let bridges = await db.query("SELECT * FROM bridges WHERE import_aa IS NOT NULL AND export_aa IS NOT NULL AND home_network IN(?) AND foreign_network IN(?)", [networks, networks]);
+	bridges = bridges.filter(isBridgeApproved);
 	console.log(`-- getting bridges`);
 	const start_ts = Date.now();
 	const gas_networks = networks.filter(n => networkApi[n].getGasPrice);
@@ -71,10 +72,12 @@ router.get('/pooled_assistants', async (ctx) => {
 	let bridgesInfo = []; // We added the info suffix to avoid confusion with the bridge route.
 	const responseData = {};
 
-	const assistants = await db.query("SELECT pooled_assistants.*, MIN(claims.creation_date) AS first_claim_date FROM pooled_assistants LEFT JOIN claims ON assistant_aa=claimant_address GROUP BY assistant_aa");
+	const approved_bridges = (await db.query("SELECT * FROM bridges")).filter(isBridgeApproved);
+	const approved_bridge_ids = new Set(approved_bridges.map(bridge => bridge.bridge_id));
+	const assistants = (await db.query("SELECT pooled_assistants.*, MIN(claims.creation_date) AS first_claim_date FROM pooled_assistants LEFT JOIN claims ON assistant_aa=claimant_address GROUP BY assistant_aa")).filter(assistant => approved_bridge_ids.has(assistant.bridge_id));
 
 	if (reqBridgesInfo || reqUsdRates) {
-		bridgesInfo = await db.query("SELECT * FROM bridges");
+		bridgesInfo = approved_bridges;
 	}
 	
 	if (reqBridgesInfo) responseData.bridges_info = bridgesInfo;

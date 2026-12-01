@@ -473,6 +473,8 @@ class Obyte {
 		const bridge = await transfers.getBridgeByAddress(aa_address);
 		if (!bridge)
 			return unlock(`response from AA ${aa_address} that doesn't belong to any bridge`);
+		if (!transfers.isBridgeApproved(bridge)) // might be already in my_watched_addresses
+			return unlock(`skipping response from AA ${aa_address} of unapproved bridge ${bridge.bridge_id}`);
 		const { bridge_id, export_aa, import_aa, home_asset, foreign_asset, stake_asset } = bridge;
 		
 		const message = responseVars && responseVars.message || '';

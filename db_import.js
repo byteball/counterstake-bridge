@@ -19,6 +19,8 @@ async function initDB(){
 		await db.query(`ALTER TABLE bridges ADD COLUMN ea_v VARCHAR(6) NOT NULL DEFAULT 'v1'`);
 		await db.query(`ALTER TABLE bridges ADD COLUMN ia_v VARCHAR(6) NOT NULL DEFAULT 'v1'`);
 	}
+	if (!rows.find(r => r.name === 'is_approved'))
+		await db.query(`ALTER TABLE bridges ADD COLUMN is_approved TINYINT NOT NULL DEFAULT 0`);
 
 	rows = await db.query("SELECT name FROM pragma_table_info('pooled_assistants')");
 	if (!rows.find(r => r.name === 'version')) {

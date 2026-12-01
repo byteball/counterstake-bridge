@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS bridges (
 	e_v VARCHAR(6) NOT NULL DEFAULT 'v1', -- export version of ABI/AA
 	i_v VARCHAR(6) NOT NULL DEFAULT 'v1', -- import version
 	ea_v VARCHAR(6) NOT NULL DEFAULT 'v1', -- export assistant version
-	ia_v VARCHAR(6) NOT NULL DEFAULT 'v1' -- import assistant version
+	ia_v VARCHAR(6) NOT NULL DEFAULT 'v1', -- import assistant version
+	is_approved TINYINT NOT NULL DEFAULT 0 -- only approved bridges are watched
 );
 -- query separator
 

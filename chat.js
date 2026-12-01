@@ -5,7 +5,7 @@ const conf = require('ocore/conf');
 const eventBus = require('ocore/event_bus');
 const db = require('ocore/db.js');
 const headlessWallet = require('headless-obyte');
-const { networkApi } = require('./transfers.js');
+const { networkApi, isBridgeApproved } = require('./transfers.js');
 
 const { utils: { parseUnits, formatUnits }, constants: { AddressZero } } = ethers;
 
@@ -16,10 +16,10 @@ async function getMyBalance(network, asset, decimals) {
 }
 
 async function getAsset(network, symbol) {
-	const [bridge_h] = await db.query("SELECT home_asset, home_asset_decimals FROM bridges WHERE home_network=? AND home_symbol=?", [network, symbol]);
+	const [bridge_h] = (await db.query("SELECT * FROM bridges WHERE home_network=? AND home_symbol=?", [network, symbol])).filter(isBridgeApproved);
 	if (bridge_h)
 		return { asset: bridge_h.home_asset, decimals: bridge_h.home_asset_decimals };
-	const [bridge_f] = await db.query("SELECT foreign_asset, foreign_asset_decimals FROM bridges WHERE foreign_network=? AND foreign_symbol=?", [network, symbol]);
+	const [bridge_f] = (await db.query("SELECT * FROM bridges WHERE foreign_network=? AND foreign_symbol=?", [network, symbol])).filter(isBridgeApproved);
 	if (bridge_f)
 		return { asset: bridge_f.foreign_asset, decimals: bridge_f.foreign_asset_decimals };
 	return {};
@@ -67,7 +67,7 @@ function start() {
 
 		if (text === 'balances') {
 			let balances = {};
-			const bridges = await db.query("SELECT * FROM bridges WHERE import_aa IS NOT NULL AND export_aa IS NOT NULL");
+			const bridges = (await db.query("SELECT * FROM bridges WHERE import_aa IS NOT NULL AND export_aa IS NOT NULL")).filter(isBridgeApproved);
 			for (let bridge of bridges) {
 				const { home_asset, foreign_asset, home_network, foreign_network, home_symbol, foreign_symbol, home_asset_decimals, foreign_asset_decimals } = bridge;
 				if (!balances[home_network])
