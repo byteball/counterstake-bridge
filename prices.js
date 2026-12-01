@@ -153,14 +153,6 @@ const fetchCryptocompareExchangeRate = async (in_currency, out_currency) => {
 	return data[out_currency]
 }
 
-const fetchObyteTokenPrices = async () => {
-	const data = await request(process.env.testnet ? `https://testnet.ostable.org/r/prices` : `https://referrals.ostable.org/prices`)
-	const prices = data.data
-	if (!prices)
-		throw Error(`no prices from referrals ${data.error}`);
-	return prices
-}
-
 function getObyteAssetPrice(asset) {
 	const price = network.exchangeRates[asset + '_USD'];
 	if (!price)
@@ -171,7 +163,11 @@ function getObyteAssetPrice(asset) {
 const fetchERC20ExchangeRateCached = cachify(fetchERC20ExchangeRate, 3)
 const fetchCryptocompareExchangeRateCached = cachify(fetchCryptocompareExchangeRate, 2)
 const fetchCoingeckoExchangeRateCached = cachify(fetchCoingeckoExchangeRate, 2)
-const fetchObyteTokenPricesCached = cachify(fetchObyteTokenPrices, 0)
+
+// rates are periodically broadcast by the hub
+function getObyteTokenPriceInUSD(asset) {
+	return network.exchangeRates[toMainnetObyteAsset(asset) + '_USD'] || null;
+}
 
 async function fetchExchangeRateCached(in_currency, out_currency, cached) {
 	in_currency = in_currency.toUpperCase();
@@ -218,8 +214,7 @@ async function fetchExchangeRateInNativeAsset(type, dst_network, claimed_asset, 
 		if (src_asset === 'base')
 			rate = await fetchExchangeRateCached('GBYTE', nativeSymbol, cached)
 		else {
-			const prices = await fetchObyteTokenPricesCached(cached);
-			const price_in_usd = prices[toMainnetObyteAsset(src_asset)];
+			const price_in_usd = getObyteTokenPriceInUSD(src_asset);
 			if (!price_in_usd)
 				return null;
 			const native_price_in_usd = await fetchExchangeRateCached(nativeSymbol, 'USD', cached)
@@ -233,9 +228,7 @@ async function fetchExchangeRateInUSD(network, asset, cached) {
 	if (network === 'Obyte') {
 		if (asset === 'base')
 			return await fetchExchangeRateCached('GBYTE', 'USD', cached);
-		const prices = await fetchObyteTokenPricesCached(cached);
-		const price_in_usd = prices[toMainnetObyteAsset(asset)];
-		return price_in_usd || null;
+		return getObyteTokenPriceInUSD(asset);
 	}
 	if (asset === AddressZero)
 		return await fetchExchangeRateCached(nativeSymbols[network], 'USD', cached);
