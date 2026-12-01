@@ -872,7 +872,8 @@ class EvmChain {
 			if (bAdded)
 				this.startWatchingImportAA(contractAddress);
 		};
-		for (let v in this.#factory_contract_addresses) {
+		const latest_version = Object.keys(this.#factory_contract_addresses).pop(); // only the latest version, older ones are open to abuse
+		for (let v of [latest_version]) {
 			const factory_contract_address = this.#factory_contract_addresses[v];
 			const contract = new ethers.Contract(factory_contract_address, factoryJson.abi, this.#provider);
 			contract.on('NewExport', onNewExport);
@@ -944,7 +945,8 @@ class EvmChain {
 			if (bAdded)
 				this.startWatchingImportAssistantAA(assistantAddress);
 		};
-		for (let v in this.#assistant_factory_contract_addresses) {
+		const latest_version = Object.keys(this.#assistant_factory_contract_addresses).pop();
+		for (let v of [latest_version]) {
 			const assistant_factory_contract_address = this.#assistant_factory_contract_addresses[v];
 			const contract = new ethers.Contract(assistant_factory_contract_address, assistantFactoryJson.abi, this.#provider);
 			contract.on('NewExportAssistant', onNewExportAssistant);

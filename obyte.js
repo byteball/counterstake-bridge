@@ -401,6 +401,8 @@ class Obyte {
 		// new export AA
 		if (getVersion(conf.export_factory_aas, aa_address)) {
 			const version = getVersion(conf.export_factory_aas, aa_address);
+			if (aa_address !== conf.export_factory_aas[conf.version])
+				return unlock(`skipping new export AA from old factory ${version}`);
 			if (!responseVars)
 				throw Error(`no responseVars in response from export factory`);
 			const export_aa = responseVars.address;
@@ -417,6 +419,8 @@ class Obyte {
 		// new import AA
 		if (getVersion(conf.import_factory_aas, aa_address)) {
 			const version = getVersion(conf.import_factory_aas, aa_address);
+			if (aa_address !== conf.import_factory_aas[conf.version])
+				return unlock(`skipping new import AA from old factory ${version}`);
 			if (!responseVars)
 				return unlock(`no responseVars in response from import factory`);
 			const import_aa = responseVars.address;
@@ -434,6 +438,8 @@ class Obyte {
 		if (getVersion(conf.export_assistant_factory_aas, aa_address) || getVersion(conf.import_assistant_factory_aas, aa_address)) {
 			const side = getVersion(conf.export_assistant_factory_aas, aa_address) ? 'export' : 'import';
 			const version = getVersion(side === 'export' ? conf.export_assistant_factory_aas : conf.import_assistant_factory_aas, aa_address);
+			if (aa_address !== (side === 'export' ? conf.export_assistant_factory_aas : conf.import_assistant_factory_aas)[conf.version])
+				return unlock(`skipping new ${side} assistant AA from old factory ${version}`);
 			if (!responseVars)
 				return unlock(`no responseVars in response from ${side} assistant factory`);
 			const assistant_aa = responseVars.address;
@@ -593,17 +599,13 @@ class Obyte {
 	}
 
 	async startWatchingFactories() {
-		for (let v in conf.export_factory_aas)
-			walletGeneral.addWatchedAddress(conf.export_factory_aas[v]);
-		for (let v in conf.import_factory_aas)
-			walletGeneral.addWatchedAddress(conf.import_factory_aas[v]);
+		walletGeneral.addWatchedAddress(conf.export_factory_aas[conf.version]);
+		walletGeneral.addWatchedAddress(conf.import_factory_aas[conf.version]);
 	}
 
 	async startWatchingAssistantFactories() {
-		for (let v in conf.export_assistant_factory_aas)
-			walletGeneral.addWatchedAddress(conf.export_assistant_factory_aas[v]);
-		for (let v in conf.import_assistant_factory_aas)
-			walletGeneral.addWatchedAddress(conf.import_assistant_factory_aas[v]);
+		walletGeneral.addWatchedAddress(conf.export_assistant_factory_aas[conf.version]);
+		walletGeneral.addWatchedAddress(conf.import_assistant_factory_aas[conf.version]);
 	}
 
 	async scanForMissedResponses() {
