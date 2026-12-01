@@ -436,8 +436,13 @@ async function attackClaim(bridge, type, claim_num, claim_txid) {
 	const counterstake = await getCounterstakeAmount(network, assistant_aa, required_counterstake, asset);
 	if (counterstake.isZero() && !required_counterstake.isZero())
 		return notifications.notifyAdmin(`0 balance available to counterstake claim ${claim_num} received in tx ${claim_txid}`);
+	// partial counterstakes are disabled
+	/*
 	if (counterstake.lt(required_counterstake))
 		notifications.notifyAdmin(`counterstaking ${counterstake} out of ${required_counterstake} on claim ${claim_num} received in tx ${claim_txid}`);
+	*/
+	if (counterstake.lt(required_counterstake))
+		return notifications.notifyAdmin(`not enough balance to fully counterstake claim ${claim_num} received in tx ${claim_txid}, have ${counterstake} out of ${required_counterstake}, will not challenge`);
 	await sendChallenge(network, bridge_aa, assistant_aa, { claim_num, bridge_id, type }, 'no', asset, counterstake);
 }
 
@@ -694,8 +699,15 @@ async function handleChallenge(bridge, type, claim_num, address, stake_on, stake
 			notifications.notifyAdmin(`0 balance available to counterstake claim ${claim_num} challenged in tx ${challenge_txid}`);
 			return unlock(`0 balance available to counterstake claim ${claim_num} challenged in tx ${challenge_txid}`);
 		}
+		// partial counterstakes are disabled
+		/*
 		if (counterstake.lt(required_counterstake))
 			notifications.notifyAdmin(`counterstaking ${counterstake} out of ${required_counterstake} to challenge ${challenge_txid} on claim ${claim_num}`);
+		*/
+		if (counterstake.lt(required_counterstake)) {
+			notifications.notifyAdmin(`not enough balance to fully counterstake claim ${claim_num} challenged in tx ${challenge_txid}, have ${counterstake} out of ${required_counterstake}, will not challenge`);
+			return unlock(`not enough balance to fully counterstake claim ${claim_num} challenged in tx ${challenge_txid}`);
+		}
 		await sendChallenge(network, bridge_aa, assistant_aa, { claim_num, bridge_id, type }, valid_outcome, asset, counterstake);
 	}
 	unlock();
