@@ -524,7 +524,7 @@ class Obyte {
 			if (typeof claimed_data === 'string' && string_utils.toNumber(claimed_data) !== null)
 				claimed_data = toNumberOrNaN(claimed_data);
 			const data = claimed_data ? string_utils.getJsonSourceString(claimed_data) : '';
-			await transfers.handleNewClaim(bridge, type, new_claim_num, trigger.data.sender_address, dest_address, claimant_address, data, trigger.data.amount, trigger.data.reward || 0, stake, trigger.data.txid, trigger.data.txts, trigger_unit, isWrapped);
+			await transfers.handleNewClaim(bridge, type, new_claim_num, trigger.data.sender_address, dest_address, claimant_address, data, trigger.data.amount, trigger.data.reward || 0, stake, trigger.data.txid, trigger.data.txts, trigger_unit, isWrapped, timestamp);
 		}
 		// challenge
 		else if (message.startsWith('current outcome')) {
@@ -542,7 +542,7 @@ class Obyte {
 				throw Error(`no stake in challenge ${trigger_unit} on claim ${claim_num}`);
 			if (asset === 'base')
 				stake -= 2000;
-			await transfers.handleChallenge(bridge, type, claim_num, trigger_address, trigger.data.stake_on, stake, trigger_unit);
+			await transfers.handleChallenge(bridge, type, claim_num, trigger_address, trigger.data.stake_on, stake, trigger_unit, timestamp);
 		}
 		// first withdrawal
 		else if (message.startsWith('finished claim ')) {
