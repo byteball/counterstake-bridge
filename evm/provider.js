@@ -3,10 +3,33 @@ const { ethers } = require("ethers");
 const conf = require('ocore/conf.js');
 
 function createProvider(url) {
-	return url.startsWith('wss://') ? new ethers.providers.WebSocketProvider(url) : new ethers.providers.JsonRpcProvider(url);
+	return (url.startsWith('wss://') || url.startsWith('ws://')) ? new ethers.providers.WebSocketProvider(url) : new ethers.providers.JsonRpcProvider(url);
 }
 
-function getProvider(network, bFree) {
+function guardWebSocketProvider(provider, network) {
+	if (!provider._websocket || typeof provider._websocket.onmessage !== 'function')
+		return provider;
+	const origOnMessage = provider._websocket.onmessage;
+	provider._websocket.onmessage = function (messageEvent) {
+		let result;
+		try {
+			result = JSON.parse(messageEvent.data);
+		}
+		catch (e) {
+			return console.log(`${network} ignoring unparseable websocket message:`, messageEvent.data, e.message);
+		}
+		if (!result || typeof result !== 'object')
+			return console.log(`${network} ignoring non-object websocket message:`, messageEvent.data);
+		if (result.id != null && !provider._requests[String(result.id)])
+			return console.log(`${network} ignoring websocket message for unknown request id ${result.id}:`, messageEvent.data);
+		if (result.id == null && result.method === 'eth_subscription' && (!result.params || typeof result.params !== 'object'))
+			return console.log(`${network} ignoring malformed eth_subscription websocket message:`, messageEvent.data);
+		return origOnMessage.call(this, messageEvent);
+	};
+	return provider;
+}
+
+function getRawProvider(network, bFree) {
 	if (process.env.devnet)
 		return new ethers.providers.JsonRpcProvider("http://0.0.0.0:7545") // ganache
 	if (process.env[network + '_provider'])
@@ -50,6 +73,10 @@ function getProvider(network, bFree) {
 			return new ethers.providers.WebSocketProvider(process.env.testnet ? `wss://wevm.testnet.kava.io` : `wss://wevm.kava-rpc.com`);
 	}
 	throw Error(`unknown network ` + network);
+}
+
+function getProvider(network, bFree) {
+	return guardWebSocketProvider(getRawProvider(network, bFree), network);
 }
 
 exports.getProvider = getProvider;

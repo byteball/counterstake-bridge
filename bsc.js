@@ -2,7 +2,7 @@
 const conf = require('ocore/conf.js');
 const EvmChain = require('./evm-chain.js');
 const { getProvider } = require("./evm/provider.js");
-const { getAddressBlocks } = require("./sqd.js");
+const { getAddressBlocks, getAddressesBlocks } = require("./sqd.js");
 
 let bCreated = false;
 
@@ -35,8 +35,16 @@ class BSC extends EvmChain {
 		return process.env.testnet ? 5 : 0; // in gwei
 	}
 
+	getCatchupInterval() {
+		return 30 * 60 * 1000;
+	}
+
 	async getAddressBlocks(address, startblock, startts, endblock) {
 		return await getAddressBlocks({ chainid: process.env.testnet ? 97 : 56, address, startblock, startts, endblock });
+	}
+
+	async getAddressesBlocks(addresses, startblock, startts, endblock, topics) {
+		return await getAddressesBlocks({ chainid: process.env.testnet ? 97 : 56, addresses, topics, startblock, startts, endblock });
 	}
 
 }

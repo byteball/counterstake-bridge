@@ -465,7 +465,7 @@ async function attackClaim(bridge, type, claim_num, claim_txid) {
 }
 
 
-async function handleNewClaim(bridge, type, claim_num, sender_address, dest_address, claimant_address, data, amount, reward, stake, txid, txts, claim_txid, bMalformed) {
+async function handleNewClaim(bridge, type, claim_num, sender_address, dest_address, claimant_address, data, amount, reward, stake, txid, txts, claim_txid, bMalformed, claim_txts) {
 
 	const raw_txts = txts; // old AAs accepted non-numeric txts
 	txts = toNumberOrNaN(raw_txts);
@@ -482,162 +482,166 @@ async function handleNewClaim(bridge, type, claim_num, sender_address, dest_addr
 
 	const network = type === 'expatriation' ? bridge.foreign_network : bridge.home_network;
 	const unlock = await mutex.lock(network);
-	console.log(`handling claim ${claim_num} in tx ${claim_txid}`);
-	const deferral_key = `claim:${bridge.bridge_id}:${type}:${claim_num}:${claim_txid}`;
+	try {
+		console.log(`handling claim ${claim_num} in tx ${claim_txid}`);
+		const deferral_key = `claim:${bridge.bridge_id}:${type}:${claim_num}:${claim_txid}`;
 
-	const [db_claim] = await db.query("SELECT * FROM claims WHERE claim_num=? AND bridge_id=? AND type=?", [claim_num, bridge.bridge_id, type]);
-	if (db_claim) {
-		if (db_claim.claim_txid === claim_txid) {
+		const [db_claim] = await db.query("SELECT * FROM claims WHERE claim_num=? AND bridge_id=? AND type=?", [claim_num, bridge.bridge_id, type]);
+		if (db_claim) {
+			if (db_claim.claim_txid === claim_txid) {
+				markResolved(network, deferral_key);
+				return console.log(`duplicate claim ${claim_num} in tx ${claim_txid}`);
+			}
+			else // will crash when inserting later
+				notifications.notifyAdmin(`new claim with the same number ${claim_num} on ${network}, possible reorg`, `new tx ${claim_txid}, existing tx ${db_claim.claim_txid}, bridge ${bridge.bridge_id}`);
+		}
+
+		// make sure the opposite network is up to date and we know all the transfers initiated there
+		const opposite_network = type === 'expatriation' ? bridge.home_network : bridge.foreign_network;
+		if (!networkApi[opposite_network]) {
 			markResolved(network, deferral_key);
-			return unlock(`duplicate claim ${claim_num} in tx ${claim_txid}`);
+			return console.log(`opposite network ${opposite_network} not active, ignoring claim ${claim_txid}`);
 		}
-		else // will crash when inserting later
-			notifications.notifyAdmin(`new claim with the same number ${claim_num} on ${network}, possible reorg`, `new tx ${claim_txid}, existing tx ${db_claim.claim_txid}, bridge ${bridge.bridge_id}`);
-	}
+		await networkApi[opposite_network].waitUntilSynced();
+		if (!bridge.import_aa || !bridge.export_aa) // maybe it became complete now?
+			bridge = await getBridge(bridge.bridge_id);
+		
+		const { bridge_id, export_aa, import_aa, export_assistant_aa, import_assistant_aa, home_asset, foreign_asset, stake_asset, home_network, foreign_network, home_asset_decimals, foreign_asset_decimals } = bridge;
+		const bCompleteBridge = import_aa && export_aa;
+		const assistant_aa = type === 'expatriation' ? import_assistant_aa : export_assistant_aa;
 
-	// make sure the opposite network is up to date and we know all the transfers initiated there
-	const opposite_network = type === 'expatriation' ? bridge.home_network : bridge.foreign_network;
-	if (!networkApi[opposite_network]) {
-		markResolved(network, deferral_key);
-		return unlock(`opposite network ${opposite_network} not active, ignoring claim ${claim_txid}`);
-	}
-	await networkApi[opposite_network].waitUntilSynced();
-	if (!bridge.import_aa || !bridge.export_aa) // maybe it became complete now?
-		bridge = await getBridge(bridge.bridge_id);
-	
-	const { bridge_id, export_aa, import_aa, export_assistant_aa, import_assistant_aa, home_asset, foreign_asset, stake_asset, home_network, foreign_network, home_asset_decimals, foreign_asset_decimals } = bridge;
-	const bCompleteBridge = import_aa && export_aa;
-	const assistant_aa = type === 'expatriation' ? import_assistant_aa : export_assistant_aa;
-
-	let amountsValid = true;
-	if (typeof amount === 'number' && (!validationUtils.isPositiveInteger(amount) || amount > constants.MAX_CAP))
-		amountsValid = false;
-	if (typeof reward === 'number' && (!validationUtils.isInteger(reward) || Math.abs(reward) > constants.MAX_CAP))
-		amountsValid = false;
-	const txtsValid = validationUtils.isPositiveInteger(txts) && txts <= 2 ** 31 - 1; // old AAs accepted any txts
-	if (!txtsValid)
-		amountsValid = false;
-	const txidValid = networkApi[opposite_network].isValidTxid(txid);
-	const senderValid = networkApi[opposite_network].isValidAddress(sender_address);
-	
-	// in case we need to delay handling of the claim
-	const tryAgain = () => {
-		console.log(`retrying handling of claim ${claim_num}`);
-		handleNewClaim(bridge, type, claim_num, sender_address, dest_address, claimant_address, data, raw_amount, raw_reward, stake, txid, raw_txts, claim_txid, bMalformed);
-	};
-
-	// sender_address and dest_address are case-sensitive! For Ethereum, use mixed case checksummed addresses only
-	const findTransfers = async () => {
-		const transfers = await db.query("SELECT * FROM transfers WHERE bridge_id=? AND txid=? AND txts=? AND sender_address=? AND dest_address=? AND type=? AND is_confirmed=1 AND is_bad=0 ORDER BY transfer_id", [bridge_id, txid, txts, sender_address, dest_address, type]);
-		console.log(`transfer candidates for ${txid}`, transfers);
-		return transfers;
-	};
-	let transfers = [];
-	if (bMalformed) // strings that are not valid UTF-8 can't match any transfer, wrapped trigger data is not allowed
-		console.log(`malformed strings or wrapped trigger data in claim ${claim_num} claim tx ${claim_txid}, tx ${safeToString(txid)}, bridge ${bridge_id}`);
-	else if (!amountsValid)
-		console.log(`invalid amounts in claim ${claim_num} claim tx ${claim_txid}, tx ${safeToString(txid)}, bridge ${bridge_id}`);
-	else if (!txidValid)
-		console.log(`invalid txid in claim ${claim_num} claim tx ${claim_txid}, tx ${safeToString(txid)}, bridge ${bridge_id}`);
-	else if (!senderValid)
-		console.log(`invalid sender address in claim ${claim_num} claim tx ${claim_txid}, tx ${txid}, bridge ${bridge_id}`, sender_address);
-	else
-		transfers = await findTransfers();
-	if (!transfers[0] && amountsValid && txidValid && senderValid && !bMalformed) {
-		console.log(`no transfer found matching claim ${claim_num} of txid ${txid} in claim tx ${claim_txid} bridge ${bridge_id}`);
-		const retryAfterTxOrTimeout = (timeout) => {
-			const t = setTimeout(tryAgain, timeout * 1000);
-			eventBus.once(txid, () => {
-				console.log(`got txid event ${txid}`);
-				clearTimeout(t);
-				tryAgain();
-			});
+		let amountsValid = true;
+		if (typeof amount === 'number' && (!validationUtils.isPositiveInteger(amount) || amount > constants.MAX_CAP))
+			amountsValid = false;
+		if (typeof reward === 'number' && (!validationUtils.isInteger(reward) || Math.abs(reward) > constants.MAX_CAP))
+			amountsValid = false;
+		const txtsValid = validationUtils.isPositiveInteger(txts) && txts <= 2 ** 31 - 1; // old AAs accepted any txts
+		if (!txtsValid)
+			amountsValid = false;
+		const txidValid = networkApi[opposite_network].isValidTxid(txid);
+		const senderValid = networkApi[opposite_network].isValidAddress(sender_address);
+		
+		// in case we need to delay handling of the claim
+		const tryAgain = () => {
+			console.log(`retrying handling of claim ${claim_num}`);
+			handleNewClaim(bridge, type, claim_num, sender_address, dest_address, claimant_address, data, raw_amount, raw_reward, stake, txid, raw_txts, claim_txid, bMalformed, claim_txts);
 		};
-		// it might be not confirmed yet
-	//	const tx = await networkApi[opposite_network].getTransaction(txid);
-		const stable_ts = await networkApi[opposite_network].getLastStableTimestamp();
-		const bTooYoung = txts >= stable_ts;
-		if (txts < Date.now() / 1000 + conf.max_ts_error && (bTooYoung || bCatchingUp)) {
-			// schedule another check
-			const timeout = bTooYoung ? (txts - stable_ts + 60) : 60;
-			markDeferred(network, deferral_key);
-			retryAfterTxOrTimeout(timeout);
-			return unlock(`the claimed transfer ${claim_num} ${bTooYoung ? 'is too young' : 'not found while catching up'}, will check again in ${timeout} s, maybe it appears in the source chain`);
-		}
-		const bMightUpdate = await networkApi[opposite_network].refresh(txid);
-		if (bMightUpdate) { // try again
-			console.log(`will try to find the transfer ${txid} again`);
-			// if we see a new transfer after refresh, we'll try to claim it but the destination network is still locked by mutex here. We'll finish here first, insert this claim, unlock the mutex, and our claim attempt will see that a claim already exists
+
+		// sender_address and dest_address are case-sensitive! For Ethereum, use mixed case checksummed addresses only
+		const findTransfers = async () => {
+			const transfers = await db.query("SELECT * FROM transfers WHERE bridge_id=? AND txid=? AND txts=? AND sender_address=? AND dest_address=? AND type=? AND is_confirmed=1 AND is_bad=0 ORDER BY transfer_id", [bridge_id, txid, txts, sender_address, dest_address, type]);
+			console.log(`transfer candidates for ${txid}`, transfers);
+			return transfers;
+		};
+		let transfers = [];
+		if (bMalformed) // strings that are not valid UTF-8 can't match any transfer, wrapped trigger data is not allowed
+			console.log(`malformed strings or wrapped trigger data in claim ${claim_num} claim tx ${claim_txid}, tx ${safeToString(txid)}, bridge ${bridge_id}`);
+		else if (!amountsValid)
+			console.log(`invalid amounts in claim ${claim_num} claim tx ${claim_txid}, tx ${safeToString(txid)}, bridge ${bridge_id}`);
+		else if (!txidValid)
+			console.log(`invalid txid in claim ${claim_num} claim tx ${claim_txid}, tx ${safeToString(txid)}, bridge ${bridge_id}`);
+		else if (!senderValid)
+			console.log(`invalid sender address in claim ${claim_num} claim tx ${claim_txid}, tx ${txid}, bridge ${bridge_id}`, sender_address);
+		else
 			transfers = await findTransfers();
-			if (transfers.length === 0) { // events might be emitted but not handled yet
-				await wait(30000);
+		if (!transfers[0] && amountsValid && txidValid && senderValid && !bMalformed) {
+			console.log(`no transfer found matching claim ${claim_num} of txid ${txid} in claim tx ${claim_txid} bridge ${bridge_id}`);
+			const retryAfterTxOrTimeout = (timeout) => {
+				const t = setTimeout(tryAgain, timeout * 1000);
+				eventBus.once(txid, () => {
+					console.log(`got txid event ${txid}`);
+					clearTimeout(t);
+					tryAgain();
+				});
+			};
+			// it might be not confirmed yet
+		//	const tx = await networkApi[opposite_network].getTransaction(txid);
+			const stable_ts = await networkApi[opposite_network].getLastStableTimestamp();
+			const bTooYoung = txts >= stable_ts;
+			if (txts < Date.now() / 1000 + conf.max_ts_error && (bTooYoung || bCatchingUp)) {
+				// schedule another check
+				const timeout = bTooYoung ? (txts - stable_ts + 60) : 60;
+				markDeferred(network, deferral_key);
+				retryAfterTxOrTimeout(timeout);
+				return console.log(`the claimed transfer ${claim_num} ${bTooYoung ? 'is too young' : 'not found while catching up'}, will check again in ${timeout} s, maybe it appears in the source chain`);
+			}
+			const bMightUpdate = await networkApi[opposite_network].refresh(txid);
+			if (bMightUpdate) { // try again
+				console.log(`will try to find the transfer ${txid} again`);
+				// if we see a new transfer after refresh, we'll try to claim it but the destination network is still locked by mutex here. We'll finish here first, insert this claim, unlock the mutex, and our claim attempt will see that a claim already exists
 				transfers = await findTransfers();
+				if (transfers.length === 0) { // events might be emitted but not handled yet
+					await wait(30000);
+					transfers = await findTransfers();
+				}
 			}
 		}
-	}
 
-	const checkTransfer = (transfer) => {
-		if (!bCompleteBridge)
-			throw Error(`found a transfer ${transfer.transfer_id} on an incomplete bridge ${bridge_id}, claim ${claim_num} in tx ${claim_txid}`);
-		if (home_asset_decimals === null || foreign_asset_decimals === null)
-			throw Error(`home_asset_decimals=${home_asset_decimals}, foreign_asset_decimals=${foreign_asset_decimals} on complete bridge ${bridge_id}, claim ${claim_num} in tx ${claim_txid}`);
-		if (!networkApi[network].dataMatches(transfer.data, data)) {
-			console.log(`data strings do not match in claim ${claim_num} tx ${claim_txid}: expected ${transfer.data}, got ${data}, bridge ${bridge_id}`);
-			return false;
+		const checkTransfer = (transfer) => {
+			if (!bCompleteBridge)
+				throw Error(`found a transfer ${transfer.transfer_id} on an incomplete bridge ${bridge_id}, claim ${claim_num} in tx ${claim_txid}`);
+			if (home_asset_decimals === null || foreign_asset_decimals === null)
+				throw Error(`home_asset_decimals=${home_asset_decimals}, foreign_asset_decimals=${foreign_asset_decimals} on complete bridge ${bridge_id}, claim ${claim_num} in tx ${claim_txid}`);
+			if (!networkApi[network].dataMatches(transfer.data, data)) {
+				console.log(`data strings do not match in claim ${claim_num} tx ${claim_txid}: expected ${transfer.data}, got ${data}, bridge ${bridge_id}`);
+				return false;
+			}
+			const src_asset_decimals = type === 'expatriation' ? home_asset_decimals : foreign_asset_decimals;
+			const dst_asset_decimals = type === 'expatriation' ? foreign_asset_decimals : home_asset_decimals;
+			if (!amountsMatch(transfer.amount, src_asset_decimals, amount, dst_asset_decimals)) {
+				console.log(`transfer amounts do not match in claim ${claim_num} tx ${claim_txid}: expected ${transfer.amount} with ${src_asset_decimals} decimals, got ${amount} with ${dst_asset_decimals} decimals, bridge ${bridge_id}`);
+				return false;
+			}
+			if (!amountsMatch(transfer.reward, src_asset_decimals, reward, dst_asset_decimals)) {
+				console.log(`transfer rewards do not match in claim ${claim_num} tx ${claim_txid}: expected ${transfer.reward} with ${src_asset_decimals} decimals, got ${reward} with ${dst_asset_decimals} decimals, bridge ${bridge_id}`);
+				return false;
+			}
+			return true;
+		};
+		transfers = transfers.filter(checkTransfer);
+		if (transfers.length > 1)
+			notifications.notifyAdmin(`more than 1 transfer?`, JSON.stringify(transfers));
+		const transfer = transfers[0];
+		if (transfer) {
+			const min_transfer_age = networkApi[opposite_network].getMinTransferAge();
+			if (transfer && txts > Date.now() / 1000 - min_transfer_age) {
+				markDeferred(network, deferral_key);
+				setTimeout(tryAgain, (txts + min_transfer_age + 1) * 1000 - Date.now());
+				return console.log(`claim ${claim_num} in tx ${claim_txid} appears to be ok but it's too young, will delay its handling to avoid reorgs`);
+			}
 		}
-		const src_asset_decimals = type === 'expatriation' ? home_asset_decimals : foreign_asset_decimals;
-		const dst_asset_decimals = type === 'expatriation' ? foreign_asset_decimals : home_asset_decimals;
-		if (!amountsMatch(transfer.amount, src_asset_decimals, amount, dst_asset_decimals)) {
-			console.log(`transfer amounts do not match in claim ${claim_num} tx ${claim_txid}: expected ${transfer.amount} with ${src_asset_decimals} decimals, got ${amount} with ${dst_asset_decimals} decimals, bridge ${bridge_id}`);
-			return false;
+		console.log(`${transfer ? 'valid' : 'invalid'} claim ${claim_num}`);
+		const transfer_id = transfer ? transfer.transfer_id : null;
+		if (transfer) { // valid claim
+			const [db_claim] = await db.query("SELECT * FROM claims WHERE transfer_id=?", [transfer_id]);
+			if (db_claim)
+				throw Error(`duplicate valid claim in trigger ${claim_txid}, previous ${db_claim.claim_num}`);
 		}
-		if (!amountsMatch(transfer.reward, src_asset_decimals, reward, dst_asset_decimals)) {
-			console.log(`transfer rewards do not match in claim ${claim_num} tx ${claim_txid}: expected ${transfer.reward} with ${src_asset_decimals} decimals, got ${reward} with ${dst_asset_decimals} decimals, bridge ${bridge_id}`);
-			return false;
+
+		const my_stake = (networkApi[network].isMyAddress(claimant_address) || claimant_address === assistant_aa) ? stake.toString() : '0';
+
+		// the prefix stops SQLite's INT affinity from converting the raw value to a number, so claims differing only by raw txts don't collide in the unique index
+		const txts_to_store = conf.storage === 'sqlite' && typeof raw_txts !== 'number' ? 'raw:' + safeToString(raw_txts) : (Number.isFinite(txts) ? txts : 0);
+
+		// raw amount and reward: old AAs treat "3e-324" and "4e-324" as different claims although both convert to the same number
+		// log the claim either way, valid or not valid
+		await db.query("INSERT INTO claims (claim_num, bridge_id, type, amount, reward, sender_address, dest_address, claimant_address, data, txid, txts, transfer_id, claim_txid, my_stake) VALUES (?,?,?, ?,?, ?,?,?, ?, ?,?, ?, ?,?)", [claim_num, bridge_id, type, raw_amount.toString(), raw_reward.toString(), safeToString(sender_address), dest_address, claimant_address, data, safeToString(txid), txts_to_store, transfer_id, claim_txid, my_stake]);
+		markResolved(network, deferral_key);
+
+		if (!transfer) { // not valid, attack it
+			eventBus.emit('fraudulent_claim', bridge, type, claim_num, sender_address, dest_address, claimant_address, data, amount, reward, stake, txid, txts, claim_txid, claim_txts);
+			await attackClaim(bridge, type, claim_num, claim_txid);
 		}
-		return true;
-	};
-	transfers = transfers.filter(checkTransfer);
-	if (transfers.length > 1)
-		notifications.notifyAdmin(`more than 1 transfer?`, JSON.stringify(transfers));
-	const transfer = transfers[0];
-	if (transfer) {
-		const min_transfer_age = networkApi[opposite_network].getMinTransferAge();
-		if (transfer && txts > Date.now() / 1000 - min_transfer_age) {
-			markDeferred(network, deferral_key);
-			setTimeout(tryAgain, (txts + min_transfer_age + 1) * 1000 - Date.now());
-			return unlock(`claim ${claim_num} in tx ${claim_txid} appears to be ok but it's too young, will delay its handling to avoid reorgs`);
-		}
+		else
+			delete unconfirmedClaims[transfer_id];
 	}
-	console.log(`${transfer ? 'valid' : 'invalid'} claim ${claim_num}`);
-	const transfer_id = transfer ? transfer.transfer_id : null;
-	if (transfer) { // valid claim
-		const [db_claim] = await db.query("SELECT * FROM claims WHERE transfer_id=?", [transfer_id]);
-		if (db_claim)
-			throw Error(`duplicate valid claim in trigger ${claim_txid}, previous ${db_claim.claim_num}`);
+	finally {
+		unlock();
 	}
-
-	const my_stake = (networkApi[network].isMyAddress(claimant_address) || claimant_address === assistant_aa) ? stake.toString() : '0';
-
-	// the prefix stops SQLite's INT affinity from converting the raw value to a number, so claims differing only by raw txts don't collide in the unique index
-	const txts_to_store = conf.storage === 'sqlite' && typeof raw_txts !== 'number' ? 'raw:' + safeToString(raw_txts) : (Number.isFinite(txts) ? txts : 0);
-
-	// raw amount and reward: old AAs treat "3e-324" and "4e-324" as different claims although both convert to the same number
-	// log the claim either way, valid or not valid
-	await db.query("INSERT INTO claims (claim_num, bridge_id, type, amount, reward, sender_address, dest_address, claimant_address, data, txid, txts, transfer_id, claim_txid, my_stake) VALUES (?,?,?, ?,?, ?,?,?, ?, ?,?, ?, ?,?)", [claim_num, bridge_id, type, raw_amount.toString(), raw_reward.toString(), safeToString(sender_address), dest_address, claimant_address, data, safeToString(txid), txts_to_store, transfer_id, claim_txid, my_stake]);
-	markResolved(network, deferral_key);
-
-	if (!transfer) { // not valid, attack it
-		eventBus.emit('fraudulent_claim', bridge, type, claim_num, sender_address, dest_address, claimant_address, data, amount, reward, stake, txid, txts, claim_txid);
-		await attackClaim(bridge, type, claim_num, claim_txid);
-	}
-	else
-		delete unconfirmedClaims[transfer_id];
-	unlock();
 }
 
 
-async function handleChallenge(bridge, type, claim_num, address, stake_on, stake, challenge_txid) {
+async function handleChallenge(bridge, type, claim_num, address, stake_on, stake, challenge_txid, challenge_txts) {
 	if (!conf.bWatchdog)
 		return console.log(`will skip challenge ${challenge_txid} as watchdog function is off`);
 	if (!isBridgeApproved(bridge))
@@ -645,94 +649,98 @@ async function handleChallenge(bridge, type, claim_num, address, stake_on, stake
 
 	const network = type === 'expatriation' ? bridge.foreign_network : bridge.home_network;
 	const unlock = await mutex.lock(network);
-	console.log(`handling challenge of claim ${claim_num} with "${stake_on}" in tx ${challenge_txid}`);
-	const deferral_key = `challenge:${bridge.bridge_id}:${type}:${claim_num}:${challenge_txid}`;
-	
-	const [db_challenge] = await db.query("SELECT * FROM challenges WHERE challenge_txid=? AND bridge_id=?", [challenge_txid, bridge.bridge_id]);
-	if (db_challenge) {
-		markResolved(network, deferral_key);
-		return unlock(`duplicate challenge on claim ${claim_num} in tx ${challenge_txid}`);
-	}
-	
-	if (!bridge.import_aa || !bridge.export_aa) // maybe it became complete while we were waiting for the lock?
-		bridge = await getBridge(bridge.bridge_id);
-	
-	const { bridge_id, export_aa, import_aa, export_assistant_aa, import_assistant_aa, home_asset, foreign_asset, stake_asset, home_symbol, home_network, foreign_network } = bridge;
-	const bCompleteBridge = import_aa && export_aa;
-	if (!bCompleteBridge) {
-		markResolved(network, deferral_key);
-		return unlock(`skipping challenge of ${home_symbol} @ ${home_network}-${foreign_network} in challenge tx ${challenge_txid} of claim ${claim_num} on bridge ${bridge_id} as the bridge is still incomplete`);
-	}
-	const bridge_aa = type === 'expatriation' ? import_aa : export_aa;
-	if (!bridge_aa)
-		throw Error(`null aa in challenge ${challenge_txid} on claim ${claim_num}`);
-	const assistant_aa = type === 'expatriation' ? import_assistant_aa : export_assistant_aa;
-	const api = networkApi[network];
-	const claim = await api.getClaim(bridge_aa, claim_num, false, false);
-	console.log(`claim challenged in trigger ${challenge_txid}`, claim);
-	if (!claim) { // no claim at all or it's already finished
-		markResolved(network, deferral_key);
-		eventBus.emit('challenge', bridge, type, claim_num, address, stake_on, stake, challenge_txid);
-		notifications.notifyAdmin(`challenged claim ${claim_num} not found, challenge tx ${challenge_txid}`, `network ${network}, bridge ${bridge_id}, AA ${bridge_aa}\nSkipping`);
-		return unlock(`ongoing claim ${claim_num} challenged in ${challenge_txid} not found, will skip`);
-	}
-
-	const valid_outcome = await getValidOutcome({ claim_num, bridge_id, type }, false);
-	// this can happen if the claim was too young when received and we delayed its processing but someone challenged it in the mean time. Will wait and retry.
-	if (valid_outcome === null) {
-		markDeferred(network, deferral_key);
-		setTimeout(() => {
-			handleChallenge(bridge, type, claim_num, address, stake_on, stake, challenge_txid);
-		}, 60 * 1000);
-		return unlock(`claim ${claim_num} challenged in ${challenge_txid} is not known yet, will retry`);
-	}
-	eventBus.emit('challenge', bridge, type, claim_num, address, stake_on, stake, challenge_txid, claim, valid_outcome);
-
-	const my_stake = await getMyStake({ claim_num, bridge_id, type });
-	if (my_stake && my_stake !== '0' && !api.isMyAddress(address) && address !== assistant_aa)
-		notifications.notifyAdmin(`my claim ${claim_num} challenged by ${address}`, `network ${network}, bridge ${bridge_id}, AA ${bridge_aa}\nstaked ${stake.toString()} on '${stake_on}'\nvalid outcome ${valid_outcome}, current outcome ${claim.current_outcome}, challenge txid ${challenge_txid}, type ${type}`);
-
-//	if (claim.type !== type)
-//		throw Error(`wrong type in claim ${claim_num}`);
-	
-	await db.query("INSERT INTO challenges (claim_num, bridge_id, type, address, stake_on, stake, challenge_txid) VALUES(?,?, ?,?, ?,?, ?)", [claim_num, bridge_id, type, address, stake_on, stake.toString(), challenge_txid]);
-	markResolved(network, deferral_key);
-	
-	if (stake_on !== claim.current_outcome)
-		return unlock(`the challenge ${challenge_txid} with "${stake_on}" on claim ${claim_num} didn't override the current outcome "${claim.current_outcome}", no need to act`);
-
-	if (claim.current_outcome !== valid_outcome) { // wrong outcome leads, attack it
-		if (!bCompleteBridge)
-			return unlock(`will not attack challenge ${challenge_txid} of claim ${claim_num} on bridge ${bridge_id} as the bridge is still incomplete`);
-		if (!conf.bAttack)
-			return unlock(`will skip challenge ${challenge_txid} as attacking function is off`);
-		const asset = type === 'expatriation' ? stake_asset : home_asset;
-		if (!asset)
-			throw Error(`null asset in challenge ${challenge_txid} on claim ${claim_num}`);
-		if (claim.expiry_ts < Date.now() / 1000) {
-			notifications.notifyAdmin(`on new challenge: challenging period expired in claim ${claim_num}`, `too late: the challenging period in claim ${claim_num} challenged by ${challenge_txid} has already expired, will not attack\nbridge ${bridge_id} on ${network}, AA ${bridge_aa}`);
-			return unlock();
+	try {
+		console.log(`handling challenge of claim ${claim_num} with "${stake_on}" in tx ${challenge_txid}`);
+		const deferral_key = `challenge:${bridge.bridge_id}:${type}:${claim_num}:${challenge_txid}`;
+		
+		const [db_challenge] = await db.query("SELECT * FROM challenges WHERE challenge_txid=? AND bridge_id=?", [challenge_txid, bridge.bridge_id]);
+		if (db_challenge) {
+			markResolved(network, deferral_key);
+			return console.log(`duplicate challenge on claim ${claim_num} in tx ${challenge_txid}`);
 		}
-		const required_counterstake = BigNumber.from(claim.challenging_target).sub(claim.stakes[valid_outcome]);
-		if (required_counterstake.lte(0) && BigNumber.from(claim.stakes[valid_outcome]).gt(0))
-			throw Error(`required counterstake is ${required_counterstake} after challenge ${challenge_txid} on claim ${claim_num}`)
-		const counterstake = await getCounterstakeAmount(network, assistant_aa, required_counterstake, asset);
-		if (counterstake.isZero() && !required_counterstake.isZero()) {
-			notifications.notifyAdmin(`0 balance available to counterstake claim ${claim_num} challenged in tx ${challenge_txid}`);
-			return unlock(`0 balance available to counterstake claim ${claim_num} challenged in tx ${challenge_txid}`);
+		
+		if (!bridge.import_aa || !bridge.export_aa) // maybe it became complete while we were waiting for the lock?
+			bridge = await getBridge(bridge.bridge_id);
+		
+		const { bridge_id, export_aa, import_aa, export_assistant_aa, import_assistant_aa, home_asset, foreign_asset, stake_asset, home_symbol, home_network, foreign_network } = bridge;
+		const bCompleteBridge = import_aa && export_aa;
+		if (!bCompleteBridge) {
+			markResolved(network, deferral_key);
+			return console.log(`skipping challenge of ${home_symbol} @ ${home_network}-${foreign_network} in challenge tx ${challenge_txid} of claim ${claim_num} on bridge ${bridge_id} as the bridge is still incomplete`);
 		}
-		// partial counterstakes are disabled
-		/*
-		if (counterstake.lt(required_counterstake))
-			notifications.notifyAdmin(`counterstaking ${counterstake} out of ${required_counterstake} to challenge ${challenge_txid} on claim ${claim_num}`);
-		*/
-		if (counterstake.lt(required_counterstake)) {
-			notifications.notifyAdmin(`not enough balance to fully counterstake claim ${claim_num} challenged in tx ${challenge_txid}, have ${counterstake} out of ${required_counterstake}, will not challenge`);
-			return unlock(`not enough balance to fully counterstake claim ${claim_num} challenged in tx ${challenge_txid}`);
+		const bridge_aa = type === 'expatriation' ? import_aa : export_aa;
+		if (!bridge_aa)
+			throw Error(`null aa in challenge ${challenge_txid} on claim ${claim_num}`);
+		const assistant_aa = type === 'expatriation' ? import_assistant_aa : export_assistant_aa;
+		const api = networkApi[network];
+		const claim = await api.getClaim(bridge_aa, claim_num, false, false);
+		console.log(`claim challenged in trigger ${challenge_txid}`, claim);
+		if (!claim) { // no claim at all or it's already finished
+			markResolved(network, deferral_key);
+			eventBus.emit('challenge', bridge, type, claim_num, address, stake_on, stake, challenge_txid, null, null, challenge_txts);
+			notifications.notifyAdmin(`challenged claim ${claim_num} not found, challenge tx ${challenge_txid}`, `network ${network}, bridge ${bridge_id}, AA ${bridge_aa}\nSkipping`);
+			return console.log(`ongoing claim ${claim_num} challenged in ${challenge_txid} not found, will skip`);
 		}
-		await sendChallenge(network, bridge_aa, assistant_aa, { claim_num, bridge_id, type }, valid_outcome, asset, counterstake);
+
+		const valid_outcome = await getValidOutcome({ claim_num, bridge_id, type }, false);
+		// this can happen if the claim was too young when received and we delayed its processing but someone challenged it in the mean time. Will wait and retry.
+		if (valid_outcome === null) {
+			markDeferred(network, deferral_key);
+			setTimeout(() => {
+				handleChallenge(bridge, type, claim_num, address, stake_on, stake, challenge_txid, challenge_txts);
+			}, 60 * 1000);
+			return console.log(`claim ${claim_num} challenged in ${challenge_txid} is not known yet, will retry`);
+		}
+		eventBus.emit('challenge', bridge, type, claim_num, address, stake_on, stake, challenge_txid, claim, valid_outcome, challenge_txts);
+
+		const my_stake = await getMyStake({ claim_num, bridge_id, type });
+		if (my_stake && my_stake !== '0' && !api.isMyAddress(address) && address !== assistant_aa)
+			notifications.notifyAdmin(`my claim ${claim_num} challenged by ${address}`, `network ${network}, bridge ${bridge_id}, AA ${bridge_aa}\nstaked ${stake.toString()} on '${stake_on}'\nvalid outcome ${valid_outcome}, current outcome ${claim.current_outcome}, challenge txid ${challenge_txid}, type ${type}`);
+
+	//	if (claim.type !== type)
+	//		throw Error(`wrong type in claim ${claim_num}`);
+		
+		await db.query("INSERT INTO challenges (claim_num, bridge_id, type, address, stake_on, stake, challenge_txid) VALUES(?,?, ?,?, ?,?, ?)", [claim_num, bridge_id, type, address, stake_on, stake.toString(), challenge_txid]);
+		markResolved(network, deferral_key);
+		
+		if (stake_on !== claim.current_outcome)
+			return console.log(`the challenge ${challenge_txid} with "${stake_on}" on claim ${claim_num} didn't override the current outcome "${claim.current_outcome}", no need to act`);
+
+		if (claim.current_outcome !== valid_outcome) { // wrong outcome leads, attack it
+			if (!bCompleteBridge)
+				return console.log(`will not attack challenge ${challenge_txid} of claim ${claim_num} on bridge ${bridge_id} as the bridge is still incomplete`);
+			if (!conf.bAttack)
+				return console.log(`will skip challenge ${challenge_txid} as attacking function is off`);
+			const asset = type === 'expatriation' ? stake_asset : home_asset;
+			if (!asset)
+				throw Error(`null asset in challenge ${challenge_txid} on claim ${claim_num}`);
+			if (claim.expiry_ts < Date.now() / 1000) {
+				notifications.notifyAdmin(`on new challenge: challenging period expired in claim ${claim_num}`, `too late: the challenging period in claim ${claim_num} challenged by ${challenge_txid} has already expired, will not attack\nbridge ${bridge_id} on ${network}, AA ${bridge_aa}`);
+				return;
+			}
+			const required_counterstake = BigNumber.from(claim.challenging_target).sub(claim.stakes[valid_outcome]);
+			if (required_counterstake.lte(0) && BigNumber.from(claim.stakes[valid_outcome]).gt(0))
+				throw Error(`required counterstake is ${required_counterstake} after challenge ${challenge_txid} on claim ${claim_num}`)
+			const counterstake = await getCounterstakeAmount(network, assistant_aa, required_counterstake, asset);
+			if (counterstake.isZero() && !required_counterstake.isZero()) {
+				notifications.notifyAdmin(`0 balance available to counterstake claim ${claim_num} challenged in tx ${challenge_txid}`);
+				return console.log(`0 balance available to counterstake claim ${claim_num} challenged in tx ${challenge_txid}`);
+			}
+			// partial counterstakes are disabled
+			/*
+			if (counterstake.lt(required_counterstake))
+				notifications.notifyAdmin(`counterstaking ${counterstake} out of ${required_counterstake} to challenge ${challenge_txid} on claim ${claim_num}`);
+			*/
+			if (counterstake.lt(required_counterstake)) {
+				notifications.notifyAdmin(`not enough balance to fully counterstake claim ${claim_num} challenged in tx ${challenge_txid}, have ${counterstake} out of ${required_counterstake}, will not challenge`);
+				return console.log(`not enough balance to fully counterstake claim ${claim_num} challenged in tx ${challenge_txid}`);
+			}
+			await sendChallenge(network, bridge_aa, assistant_aa, { claim_num, bridge_id, type }, valid_outcome, asset, counterstake);
+		}
 	}
-	unlock();
+	finally {
+		unlock();
+	}
 }
 
 
@@ -743,52 +751,56 @@ async function handleWithdrawal(bridge, type, claim_num, withdrawal_txid) {
 		return console.log(`skipping withdrawal of ${home_symbol} @ ${home_network}-${foreign_network} on bridge ${bridge_id} as the bridge is still incomplete`);
 	const network = type === 'expatriation' ? foreign_network : home_network;
 	const unlock = await mutex.lock(network);
-	const claim_info = { claim_num, bridge_id, type };
+	try {
+		const claim_info = { claim_num, bridge_id, type };
 
-	const bridge_aa = type === 'expatriation' ? import_aa : export_aa;
-	if (!bridge_aa)
-		throw Error(`null aa in withdrawal ${withdrawal_txid} on claim ${claim_num}`);
-	const desc = `claim ${claim_num} on ${network} bridge ${bridge_id} AA ${bridge_aa} for ${home_symbol}`;
-	console.log(`handling withdrawal tx ${withdrawal_txid} from ${desc}`);
-	let assistant_aa = type === 'expatriation' ? import_assistant_aa : export_assistant_aa;
-	const api = networkApi[network];
-	const valid_outcome = await getValidOutcome({ claim_num, bridge_id, type }, false);
-	if (valid_outcome === null) {
-		if (!bCatchingUpOrHandlingPostponedEvents)
-			throw Error(`withdrawn ${desc} not found`);
-		setTimeout(() => {
-			console.log(`retrying withdrawal ${withdrawal_txid}`);
-			handleWithdrawal(bridge, type, claim_num, withdrawal_txid);
-		}, 3 * 60 * 1000);
-		return unlock(`withdrawn ${desc} not found while catching up, will retry later`);
-	}
-	const claim = await api.getClaim(bridge_aa, claim_num, true, true);
-	if (claim.current_outcome === valid_outcome) {
-		console.log(`${desc} finished as expected`);
-		if (!isZero(claim.stakes.no)) { // it was challenged
-			if (assistant_aa && api.isMyAddress(claim.claimant_address)) // claimed myself
-				assistant_aa = undefined;
-			if (network !== 'Obyte')
-				await wait(3000); // getMyStake() might go to a different node that is not perfectly synced
-			const my_stake = await api.getMyStake(bridge_aa, claim_num, valid_outcome);
-			const my_assistant_stake = assistant_aa ? await api.getMyStake(bridge_aa, claim_num, valid_outcome, assistant_aa) : 0;
-			console.log(`my stake on ${desc} was ${my_stake} as myself aand ${my_assistant_stake} as assistant`); // duplicates are harmless
-			if (!isZero(my_stake) || !isZero(my_assistant_stake)) {
-				console.log(`will withdraw from ${desc}`);
-				await sendWithdrawalRequest(network, bridge_aa, claim_info, assistant_aa);
+		const bridge_aa = type === 'expatriation' ? import_aa : export_aa;
+		if (!bridge_aa)
+			throw Error(`null aa in withdrawal ${withdrawal_txid} on claim ${claim_num}`);
+		const desc = `claim ${claim_num} on ${network} bridge ${bridge_id} AA ${bridge_aa} for ${home_symbol}`;
+		console.log(`handling withdrawal tx ${withdrawal_txid} from ${desc}`);
+		let assistant_aa = type === 'expatriation' ? import_assistant_aa : export_assistant_aa;
+		const api = networkApi[network];
+		const valid_outcome = await getValidOutcome({ claim_num, bridge_id, type }, false);
+		if (valid_outcome === null) {
+			if (!bCatchingUpOrHandlingPostponedEvents)
+				throw Error(`withdrawn ${desc} not found`);
+			setTimeout(() => {
+				console.log(`retrying withdrawal ${withdrawal_txid}`);
+				handleWithdrawal(bridge, type, claim_num, withdrawal_txid);
+			}, 3 * 60 * 1000);
+			return console.log(`withdrawn ${desc} not found while catching up, will retry later`);
+		}
+		const claim = await api.getClaim(bridge_aa, claim_num, true, true);
+		if (claim.current_outcome === valid_outcome) {
+			console.log(`${desc} finished as expected`);
+			if (!isZero(claim.stakes.no)) { // it was challenged
+				if (assistant_aa && api.isMyAddress(claim.claimant_address)) // claimed myself
+					assistant_aa = undefined;
+				if (network !== 'Obyte')
+					await wait(3000); // getMyStake() might go to a different node that is not perfectly synced
+				const my_stake = await api.getMyStake(bridge_aa, claim_num, valid_outcome);
+				const my_assistant_stake = assistant_aa ? await api.getMyStake(bridge_aa, claim_num, valid_outcome, assistant_aa) : 0;
+				console.log(`my stake on ${desc} was ${my_stake} as myself aand ${my_assistant_stake} as assistant`); // duplicates are harmless
+				if (!isZero(my_stake) || !isZero(my_assistant_stake)) {
+					console.log(`will withdraw from ${desc}`);
+					await sendWithdrawalRequest(network, bridge_aa, claim_info, assistant_aa);
+				}
+				else
+					await finishClaim(claim_info);
 			}
 			else
 				await finishClaim(claim_info);
 		}
-		else
+		else {
+			notifications.notifyAdmin(`${desc} finished as "${claim.current_outcome}" in ${withdrawal_txid}, expected "${valid_outcome}"`, JSON.stringify(claim, null, 2));
 			await finishClaim(claim_info);
+			eventBus.emit('finished_as_fraud', bridge, type, claim_num, withdrawal_txid, claim, valid_outcome);
+		}
 	}
-	else {
-		notifications.notifyAdmin(`${desc} finished as "${claim.current_outcome}" in ${withdrawal_txid}, expected "${valid_outcome}"`, JSON.stringify(claim, null, 2));
-		await finishClaim(claim_info);
-		eventBus.emit('finished_as_fraud', bridge, type, claim_num, withdrawal_txid, claim, valid_outcome);
+	finally {
+		unlock();
 	}
-	unlock();
 }
 
 function isZero(amount) {

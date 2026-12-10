@@ -25,6 +25,9 @@ const assistantFactoryJson = require('./evm/build/contracts/AssistantFactory.jso
 const { BigNumber, constants: { AddressZero } } = ethers;
 const { defaultAbiCoder, Utf8ErrorFuncs, toUtf8String, arrayify } = ethers.utils;
 const TIMEOUT_BETWEEN_TRANSACTIONS = 3000;
+const MAX_PERIODIC_CATCHUP_FAILURES = 3;
+const PERIODIC_CATCHUP_RETRY_DELAY = 5 * 60 * 1000;
+const eventHandlerErrors = new WeakSet();
 
 let cachedMinTxAges = {};
 let cachedFirstChallengingPeriods = {};
@@ -39,6 +42,7 @@ class EvmChain {
 	#contractsByAddress = {};
 	#bCatchingUp = true;
 	#last_caughtup_block;
+	#startupScan = null;
 	#last_tx_ts = 0;
 	#bWaitForMined = false; // set to true for unreliable providers that might lose a transaction
 	#approved = {};
@@ -49,6 +53,10 @@ class EvmChain {
 
 	getMaxBlockRange() {
 		return 0;
+	}
+
+	getCatchupInterval() {
+		return 12 * 3600 * 1000;
 	}
 
 	getStaticGasPrice() {
@@ -468,43 +476,51 @@ class EvmChain {
 
 	async sendChallenge(bridge_aa, claim_num, stake_on, asset, counterstake) {
 		const unlock = await mutex.lock(this.network + 'Tx');
-		await this.waitBetweenTransactions();
-		if (asset !== AddressZero) {
-			const approval_res = await this.approve(asset, bridge_aa);
-			if (!approval_res)
-				throw Error(`sendChallenge: failed to approve ${bridge_aa} to spend our ${asset}`);
+		try {
+			await this.waitBetweenTransactions();
+			if (asset !== AddressZero) {
+				const approval_res = await this.approve(asset, bridge_aa);
+				if (!approval_res)
+					throw Error(`sendChallenge: failed to approve ${bridge_aa} to spend our ${asset}`);
+			}
+			const side = stake_on === 'yes' ? 1 : 0;
+			const contract = this.#contractsByAddress[bridge_aa];
+			let opts = { value: (asset === AddressZero) ? counterstake : 0 };
+			if (this.getGasPriceMultiplier())
+				opts.gasPrice = Math.round(1e9 * (await this.getGasPrice()));
+			const res = await contract['challenge(uint256,uint8,uint256)'](claim_num, side, counterstake, opts);
+			const txid = res.hash;
+			console.log(`${this.network} sent counterstake ${counterstake} for "${stake_on}" to challenge claim ${claim_num}: ${txid}`);
+			this.#last_tx_ts = Date.now();
+			if (this.#bWaitForMined)
+				await res.wait();
+			return txid;
 		}
-		const side = stake_on === 'yes' ? 1 : 0;
-		const contract = this.#contractsByAddress[bridge_aa];
-		let opts = { value: (asset === AddressZero) ? counterstake : 0 };
-		if (this.getGasPriceMultiplier())
-			opts.gasPrice = Math.round(1e9 * (await this.getGasPrice()));
-		const res = await contract['challenge(uint256,uint8,uint256)'](claim_num, side, counterstake, opts);
-		const txid = res.hash;
-		console.log(`${this.network} sent counterstake ${counterstake} for "${stake_on}" to challenge claim ${claim_num}: ${txid}`);
-		this.#last_tx_ts = Date.now();
-		if (this.#bWaitForMined)
-			await res.wait();
-		unlock();
-		return txid;
+		finally {
+			unlock();
+		}
 	}
 
 	async sendChallengeFromPooledAssistant(assistant_aa, claim_num, stake_on, counterstake) {
 		const unlock = await mutex.lock(this.network + 'Tx');
-		await this.waitBetweenTransactions();
-		const side = stake_on === 'yes' ? 1 : 0;
-		const contract = this.#contractsByAddress[assistant_aa];
-		let opts = {};
-		if (this.getGasPriceMultiplier())
-			opts.gasPrice = Math.round(1e9 * (await this.getGasPrice()));
-		const res = await contract.challenge(claim_num, side, counterstake, opts);
-		const txid = res.hash;
-		console.log(`${this.network} sent assistant counterstake ${counterstake} for "${stake_on}" to challenge claim ${claim_num}: ${txid}`);
-		this.#last_tx_ts = Date.now();
-		if (this.#bWaitForMined)
-			await res.wait();
-		unlock();
-		return txid;
+		try {
+			await this.waitBetweenTransactions();
+			const side = stake_on === 'yes' ? 1 : 0;
+			const contract = this.#contractsByAddress[assistant_aa];
+			let opts = {};
+			if (this.getGasPriceMultiplier())
+				opts.gasPrice = Math.round(1e9 * (await this.getGasPrice()));
+			const res = await contract.challenge(claim_num, side, counterstake, opts);
+			const txid = res.hash;
+			console.log(`${this.network} sent assistant counterstake ${counterstake} for "${stake_on}" to challenge claim ${claim_num}: ${txid}`);
+			this.#last_tx_ts = Date.now();
+			if (this.#bWaitForMined)
+				await res.wait();
+			return txid;
+		}
+		finally {
+			unlock();
+		}
 	}
 
 	async withdrawManagementFeeFromPooledAssistant(assistant_aa) {
@@ -543,30 +559,34 @@ class EvmChain {
 
 	async sendWithdrawalRequest(bridge_aa, claim_num, to_address) {
 		const unlock = await mutex.lock(this.network + 'Tx');
-		await this.waitBetweenTransactions();
-		const contract = this.#contractsByAddress[bridge_aa];
-		let opts = {};
-		if (to_address) { // it must be an assistant contract
-			const code = await this.#provider.getCode(to_address);
-			const masterAddress = ethers.utils.getAddress('0x' + code.slice(22, 62));
-			opts.accessList = [
-				{ address: masterAddress, storageKeys: [] },
-				{ address: to_address, storageKeys: ["0x0000000000000000000000000000000000000000000000000000000000000007"] },
-			];
-			opts.gasLimit = 300000;
+		try {
+			await this.waitBetweenTransactions();
+			const contract = this.#contractsByAddress[bridge_aa];
+			let opts = {};
+			if (to_address) { // it must be an assistant contract
+				const code = await this.#provider.getCode(to_address);
+				const masterAddress = ethers.utils.getAddress('0x' + code.slice(22, 62));
+				opts.accessList = [
+					{ address: masterAddress, storageKeys: [] },
+					{ address: to_address, storageKeys: ["0x0000000000000000000000000000000000000000000000000000000000000007"] },
+				];
+				opts.gasLimit = 300000;
+			}
+			if (this.getGasPriceMultiplier())
+				opts.gasPrice = Math.round(1e9 * (await this.getGasPrice()));
+			const res = to_address
+				? await contract['withdraw(uint256,address)'](claim_num, to_address, opts)
+				: await contract['withdraw(uint256)'](claim_num, opts);
+			const txid = res.hash;
+			console.log(`${this.network} sent withdrawal request on claim ${claim_num} to ${to_address || 'self'}: ${txid}`);
+			this.#last_tx_ts = Date.now();
+			if (this.#bWaitForMined)
+				await res.wait();
+			return txid;
 		}
-		if (this.getGasPriceMultiplier())
-			opts.gasPrice = Math.round(1e9 * (await this.getGasPrice()));
-		const res = to_address
-			? await contract['withdraw(uint256,address)'](claim_num, to_address, opts)
-			: await contract['withdraw(uint256)'](claim_num, opts);
-		const txid = res.hash;
-		console.log(`${this.network} sent withdrawal request on claim ${claim_num} to ${to_address || 'self'}: ${txid}`);
-		this.#last_tx_ts = Date.now();
-		if (this.#bWaitForMined)
-			await res.wait();
-		unlock();
-		return txid;
+		finally {
+			unlock();
+		}
 	}
 
 	async sendPayment(asset, address, amount, recipient_device_address) {
@@ -655,83 +675,101 @@ class EvmChain {
 
 	async onNewExpatriation(sender_address, amount, reward, foreign_address, data, event) {
 		const unlock = await mutex.lock(this.network + 'Event');
-		console.log('NewExpatriation event', this.network, sender_address, amount.toString(), reward.toString(), foreign_address, data, event);
-		const txid = event.transactionHash;
-		const txts = await this.getBlockTimestamp(event.blockHash);
-		const bridge = await transfers.getBridgeByAddress(event.address, true);
-		const { bridge_id, export_aa } = bridge;
-		if (export_aa !== event.address)
-			throw Error(`expatriation on non-export address? export_aa=${export_aa}, address=${event.address}`);
-		const transfer = { bridge_id, type: 'expatriation', amount, reward, sender_address, dest_address: foreign_address, data, txid, txts };
-		console.log('transfer', transfer);
-		event.removed ? await transfers.removeTransfer(transfer) : await transfers.addTransfer(transfer, true);
-	//	await this.updateLastBlock(event.blockNumber);
-		unlock();
+		try {
+			console.log('NewExpatriation event', this.network, sender_address, amount.toString(), reward.toString(), foreign_address, data, event);
+			const txid = event.transactionHash;
+			const txts = await this.getBlockTimestamp(event.blockHash);
+			const bridge = await transfers.getBridgeByAddress(event.address, true);
+			const { bridge_id, export_aa } = bridge;
+			if (export_aa !== event.address)
+				throw Error(`expatriation on non-export address? export_aa=${export_aa}, address=${event.address}`);
+			const transfer = { bridge_id, type: 'expatriation', amount, reward, sender_address, dest_address: foreign_address, data, txid, txts };
+			console.log('transfer', transfer);
+			event.removed ? await transfers.removeTransfer(transfer) : await transfers.addTransfer(transfer, true);
+		//	await this.updateLastBlock(event.blockNumber);
+		}
+		finally {
+			unlock();
+		}
 	}
 
 	async onNewRepatriation(sender_address, amount, reward, home_address, data, event) {
 		const unlock = await mutex.lock(this.network + 'Event');
-		console.log('NewRepatriation event', this.network, sender_address, amount.toString(), reward.toString(), home_address, data, event);
-		const txid = event.transactionHash;
-		const txts = await this.getBlockTimestamp(event.blockHash);
-		const bridge = await transfers.getBridgeByAddress(event.address, true);
-		const { bridge_id, import_aa } = bridge;
-		if (import_aa !== event.address)
-			throw Error(`repatriation on non-export address? import_aa=${import_aa}, address=${event.address}`);
-		const transfer = { bridge_id, type: 'repatriation', amount, reward, sender_address, dest_address: home_address, data, txid, txts };
-		event.removed ? await transfers.removeTransfer(transfer) : await transfers.addTransfer(transfer, true);
-	//	await this.updateLastBlock(event.blockNumber);
-		unlock();
+		try {
+			console.log('NewRepatriation event', this.network, sender_address, amount.toString(), reward.toString(), home_address, data, event);
+			const txid = event.transactionHash;
+			const txts = await this.getBlockTimestamp(event.blockHash);
+			const bridge = await transfers.getBridgeByAddress(event.address, true);
+			const { bridge_id, import_aa } = bridge;
+			if (import_aa !== event.address)
+				throw Error(`repatriation on non-export address? import_aa=${import_aa}, address=${event.address}`);
+			const transfer = { bridge_id, type: 'repatriation', amount, reward, sender_address, dest_address: home_address, data, txid, txts };
+			event.removed ? await transfers.removeTransfer(transfer) : await transfers.addTransfer(transfer, true);
+		//	await this.updateLastBlock(event.blockNumber);
+		}
+		finally {
+			unlock();
+		}
 	}
 
 	async onNewClaim(claim_num, author_address, sender_address, recipient_address, txid, txts, amount, reward, stake, data, expiry_ts, event) {
 		const unlock = await mutex.lock(this.network + 'Event');
-		claim_num = claim_num.toNumber();
-		console.log('NewClaim event', this.network, claim_num, author_address, sender_address, recipient_address, txid, txts, amount.toString(), reward.toString(), stake.toString(), data, expiry_ts, event);
-		if (event.removed)
-			return unlock(`the claim event was removed, ignoring`);
-		const bridge = await transfers.getBridgeByAddress(event.address, true);
-		const type = getType(event.address, bridge);
-		const dest_address = recipient_address;
-		const claimant_address = author_address;
-		await transfers.handleNewClaim(bridge, type, claim_num, sender_address, dest_address, claimant_address, data, amount, reward, stake, txid, txts, event.transactionHash);
-	//	await this.updateLastBlock(event.blockNumber);
-		unlock();
+		try {
+			claim_num = claim_num.toNumber();
+			console.log('NewClaim event', this.network, claim_num, author_address, sender_address, recipient_address, txid, txts, amount.toString(), reward.toString(), stake.toString(), data, expiry_ts, event);
+			if (event.removed)
+				return console.log(`the claim event was removed, ignoring`);
+			const bridge = await transfers.getBridgeByAddress(event.address, true);
+			const type = getType(event.address, bridge);
+			const dest_address = recipient_address;
+			const claimant_address = author_address;
+			await transfers.handleNewClaim(bridge, type, claim_num, sender_address, dest_address, claimant_address, data, amount, reward, stake, txid, txts, event.transactionHash);
+		//	await this.updateLastBlock(event.blockNumber);
+		}
+		finally {
+			unlock();
+		}
 	}
 
 	async onNewChallenge(claim_num, author_address, stake, outcome, current_outcome, yes_stake, no_stake, expiry_ts, challenging_target, event) {
 		const unlock = await mutex.lock(this.network + 'Event');
-		claim_num = claim_num.toNumber();
-		console.log('NewChallenge event', this.network, claim_num, author_address, stake.toString(), outcome, current_outcome, yes_stake, no_stake, expiry_ts, challenging_target, event);
-		if (event.removed)
-			return unlock(`the challenge event was removed, ignoring`);
-		const bridge = await transfers.getBridgeByAddress(event.address, true);
-		const type = getType(event.address, bridge);
-		// several challenges can be sent from one tx but challenges are identified by txid, add -2, -3, ... to the 2nd, 3rd, ... challenge in the tx
-		// the RPC node serving the receipt request can lag behind the one that served the event
-		const receipt = await retryRpc(() => this.#provider.getTransactionReceipt(event.transactionHash), { name: `getTransactionReceipt ${this.network} ${event.transactionHash}`, attempts: 5, retryNull: true });
-		if (!receipt) {
-			unlock();
-			throw Error(`no receipt for tx ${event.transactionHash}`);
+		try {
+			claim_num = claim_num.toNumber();
+			console.log('NewChallenge event', this.network, claim_num, author_address, stake.toString(), outcome, current_outcome, yes_stake, no_stake, expiry_ts, challenging_target, event);
+			if (event.removed)
+				return console.log(`the challenge event was removed, ignoring`);
+			const bridge = await transfers.getBridgeByAddress(event.address, true);
+			const type = getType(event.address, bridge);
+			// several challenges can be sent from one tx but challenges are identified by txid, add -2, -3, ... to the 2nd, 3rd, ... challenge in the tx
+			// the RPC node serving the receipt request can lag behind the one that served the event
+			const receipt = await retryRpc(() => this.#provider.getTransactionReceipt(event.transactionHash), { name: `getTransactionReceipt ${this.network} ${event.transactionHash}`, attempts: 5, retryNull: true });
+			if (!receipt)
+				throw Error(`no receipt for tx ${event.transactionHash}`);
+			const prev_count = receipt.logs.filter(log => log.address === event.address && log.topics[0] === event.topics[0] && log.logIndex < event.logIndex).length;
+			const challenge_txid = prev_count === 0 ? event.transactionHash : event.transactionHash + '-' + (prev_count + 1);
+			await transfers.handleChallenge(bridge, type, claim_num, author_address, outcome ? 'yes' : 'no', stake, challenge_txid);
+		//	await this.updateLastBlock(event.blockNumber);
 		}
-		const prev_count = receipt.logs.filter(log => log.address === event.address && log.topics[0] === event.topics[0] && log.logIndex < event.logIndex).length;
-		const challenge_txid = prev_count === 0 ? event.transactionHash : event.transactionHash + '-' + (prev_count + 1);
-		await transfers.handleChallenge(bridge, type, claim_num, author_address, outcome ? 'yes' : 'no', stake, challenge_txid);
-	//	await this.updateLastBlock(event.blockNumber);
-		unlock();
+		finally {
+			unlock();
+		}
 	}
 
 	async onFinishedClaim(claim_num, outcome, event) {
 		const unlock = await mutex.lock(this.network + 'Event');
-		claim_num = claim_num.toNumber();
-		console.log('FinishedClaim event', this.network, claim_num, outcome, event);
-		if (event.removed)
-			return unlock(`the finish event was removed, ignoring`);
-		const bridge = await transfers.getBridgeByAddress(event.address, true);
-		const type = getType(event.address, bridge);
-		await transfers.handleWithdrawal(bridge, type, claim_num, event.transactionHash);
-	//	await this.updateLastBlock(event.blockNumber);
-		unlock();
+		try {
+			claim_num = claim_num.toNumber();
+			console.log('FinishedClaim event', this.network, claim_num, outcome, event);
+			if (event.removed)
+				return console.log(`the finish event was removed, ignoring`);
+			const bridge = await transfers.getBridgeByAddress(event.address, true);
+			const type = getType(event.address, bridge);
+			await transfers.handleWithdrawal(bridge, type, claim_num, event.transactionHash);
+		//	await this.updateLastBlock(event.blockNumber);
+		}
+		finally {
+			unlock();
+		}
 	}
 
 
@@ -888,14 +926,26 @@ class EvmChain {
 		
 			// get factory events that are beyond the block range
 			const last_block = Math.max(await this.getLastBlock() - 100, 0);
-			const top_available_block = await this.getTopAvailableBlock();
+			let top_available_block = await this.getTopAvailableBlock();
 			if (top_available_block > last_block) {
 				console.log(this.network, 'factories top available block', top_available_block, '> last block', last_block);
-				const blocks = await this.getAddressBlocks(factory_contract_address, last_block, undefined, top_available_block);
-				console.log('factories blocks of missed txs', this.network, blocks);
-				for (let blockNumber of blocks) {
-					await processPastEventsOnContract(blockNumber, blockNumber);
+				const processBlocks = async (blocks) => {
+					console.log('factories blocks of missed txs', this.network, blocks);
+					for (let blockNumber of blocks)
+						await processPastEventsOnContract(blockNumber, blockNumber);
+				};
+				if (this.getAddressesBlocks) {
+					top_available_block = await this.#scanOrReuseBatchedBlocks(
+						[factory_contract_address],
+						last_block,
+						top_available_block,
+						() => getEventTopics(contract, FACTORY_EVENTS),
+						(addr, blocks) => processBlocks(blocks),
+						await this.#doStartupScan(last_block, top_available_block)
+					);
 				}
+				else
+					await processBlocks(await this.getAddressBlocks(factory_contract_address, last_block, undefined, top_available_block));
 			}
 
 			// reuse the top_available_block snapshot taken above rather than letting getSinceBlock() re-query a
@@ -961,14 +1011,26 @@ class EvmChain {
 
 			// get factory events that are beyond the block range
 			const last_block = Math.max(await this.getLastBlock() - 100, 0);
-			const top_available_block = await this.getTopAvailableBlock();
+			let top_available_block = await this.getTopAvailableBlock();
 			if (top_available_block > last_block) {
 				console.log(this.network, 'assistants top available block', top_available_block, '> last block', last_block);
-				const blocks = await this.getAddressBlocks(assistant_factory_contract_address, last_block, undefined, top_available_block);
-				console.log('assistants blocks of missed txs', this.network, blocks);
-				for (let blockNumber of blocks) {
-					await processPastEventsOnContract(blockNumber, blockNumber);
+				const processBlocks = async (blocks) => {
+					console.log('assistants blocks of missed txs', this.network, blocks);
+					for (let blockNumber of blocks)
+						await processPastEventsOnContract(blockNumber, blockNumber);
+				};
+				if (this.getAddressesBlocks) {
+					top_available_block = await this.#scanOrReuseBatchedBlocks(
+						[assistant_factory_contract_address],
+						last_block,
+						top_available_block,
+						() => getEventTopics(contract, ASSISTANT_FACTORY_EVENTS),
+						(addr, blocks) => processBlocks(blocks),
+						await this.#doStartupScan(last_block, top_available_block)
+					);
 				}
+				else
+					await processBlocks(await this.getAddressBlocks(assistant_factory_contract_address, last_block, undefined, top_available_block));
 			}
 
 			// reuse the top_available_block snapshot taken above rather than letting getSinceBlock() re-query a
@@ -997,24 +1059,138 @@ class EvmChain {
 		return count;
 	}
 
+	async #doStartupScan(last_block, top_available_block) {
+		if (this.#startupScan)
+			return this.#startupScan;
+		const topicSet = new Set();
+		const startupAddressSet = new Set();
+		const latest_version = this.#factory_contract_addresses && Object.keys(this.#factory_contract_addresses).pop();
+		const factory_contract_address = latest_version && this.#factory_contract_addresses[latest_version];
+		if (factory_contract_address) {
+			startupAddressSet.add(factory_contract_address);
+			for (const e of FACTORY_EVENTS)
+				topicSet.add(factoryInterface.getEventTopic(e));
+		}
+		const latest_assistant_version = this.#assistant_factory_contract_addresses && Object.keys(this.#assistant_factory_contract_addresses).pop();
+		const assistant_factory_contract_address = latest_assistant_version && this.#assistant_factory_contract_addresses[latest_assistant_version];
+		if (assistant_factory_contract_address) {
+			startupAddressSet.add(assistant_factory_contract_address);
+			for (const e of ASSISTANT_FACTORY_EVENTS)
+				topicSet.add(assistantFactoryInterface.getEventTopic(e));
+		}
+		const bridgeAddresses = Object.keys(this.#contractsByAddress).filter(a => this.#contractsByAddress[a].filters.NewClaim);
+		for (const addr of bridgeAddresses) {
+			startupAddressSet.add(addr);
+			for (const topic of getEventTopics(this.#contractsByAddress[addr], BRIDGE_EVENTS))
+				topicSet.add(topic);
+		}
+		if (startupAddressSet.size === 0)
+			return null;
+		const startupAddresses = [...startupAddressSet];
+		const startupTopics = [...topicSet];
+		const matchedBlocksByAddr = Object.fromEntries(startupAddresses.map(a => [a, new Set()]));
+		const { nextBlock, bStoppedAtFinalizedHead } = await this.#scanBatchedBlocks(startupAddresses, last_block, top_available_block, startupTopics, async (blocksByAddress) => {
+			for (const addr of startupAddresses) {
+				for (const blockNum of blocksByAddress[addr] || [])
+					matchedBlocksByAddr[addr].add(blockNum);
+			}
+		});
+		const startupBlocksByAddress = {};
+		for (const addr of startupAddresses)
+			startupBlocksByAddress[addr] = Array.from(matchedBlocksByAddr[addr]).sort((a, b) => a - b);
+		return (this.#startupScan = {
+			last_block,
+			next_block: nextBlock,
+			bStoppedAtFinalizedHead,
+			blocksByAddress: startupBlocksByAddress,
+			scannedAddresses: startupAddressSet,
+		});
+	}
+
+	async #scanBatchedBlocks(addresses, from_block, top_available_block, topics, onBlocks) {
+		let scan_from = from_block;
+		let scan_to = top_available_block;
+		for (let pass = 0; ; pass++) {
+			const res = await this.getAddressesBlocks(addresses, scan_from, undefined, scan_to, topics);
+			await onBlocks(res.blocksByAddress, scan_from);
+			if (res.nextBlock <= scan_from)
+				return { nextBlock: scan_from, bStoppedAtFinalizedHead: true };
+			scan_from = Math.min(scan_to + 1, res.nextBlock);
+			if (res.nextBlock <= scan_to)
+				return { nextBlock: scan_from, bStoppedAtFinalizedHead: true };
+			if (pass >= 4)
+				return { nextBlock: scan_from, bStoppedAtFinalizedHead: false };
+			const fresh_top = await this.getTopAvailableBlock();
+			if (fresh_top - scan_from < this.getMaxBlockRange())
+				return { nextBlock: scan_from, bStoppedAtFinalizedHead: false };
+			scan_to = fresh_top;
+		}
+	}
+
+	async #scanOrReuseBatchedBlocks(addresses, last_block, top_available_block, getTopics, onAddressBlocks, startupScan) {
+		const prescanned = startupScan ? addresses.filter(a => startupScan.scannedAddresses.has(a)) : [];
+		const unscanned = startupScan ? addresses.filter(a => !startupScan.scannedAddresses.has(a)) : addresses;
+		const tops = [];
+		if (prescanned.length > 0) {
+			for (const addr of prescanned)
+				await onAddressBlocks(addr, startupScan.blocksByAddress[addr] || [], startupScan.last_block);
+			let next_block = startupScan.next_block;
+			if (!startupScan.bStoppedAtFinalizedHead) {
+				const fresh_top = await this.getTopAvailableBlock();
+				if (fresh_top - next_block >= this.getMaxBlockRange()) {
+					({ nextBlock: next_block } = await this.#scanBatchedBlocks(prescanned, next_block, fresh_top, getTopics(prescanned), async (blocksByAddress, from_block) => {
+						for (const addr of prescanned)
+							await onAddressBlocks(addr, blocksByAddress[addr], from_block);
+					}));
+				}
+			}
+			tops.push(next_block);
+		}
+		if (unscanned.length > 0) {
+			const { nextBlock } = await this.#scanBatchedBlocks(unscanned, last_block, top_available_block, getTopics(unscanned), async (blocksByAddress, from_block) => {
+				for (const addr of unscanned)
+					await onAddressBlocks(addr, blocksByAddress[addr], from_block);
+			});
+			tops.push(nextBlock);
+		}
+		return tops.length > 0 ? Math.min(...tops) : top_available_block;
+	}
+
 	// called on start-up to handle missed transfers
 	async catchup() {
 		console.log(`will catch up ${this.network}, last caught up block ${this.#last_caughtup_block}`);
 
+		const startupScan = !this.#last_caughtup_block ? this.#startupScan : null;
+		this.#startupScan = null;
+
 		// get events that are beyond the block range
 		const last_block = this.#last_caughtup_block || Math.max(await this.getLastBlock() - 100, 0);
-		const top_available_block = await this.getTopAvailableBlock();
+		let top_available_block = await this.getTopAvailableBlock();
 		if (top_available_block > last_block) {
-			for (let address in this.#contractsByAddress) {
+			const bridgeAddresses = Object.keys(this.#contractsByAddress).filter(a => this.#contractsByAddress[a].filters.NewClaim);
+			const processBridgeBlocks = async (address, blocks, from_block) => {
 				const contract = this.#contractsByAddress[address];
-				if (!contract.filters.NewClaim) // not a bridge, must be an assistant
-					continue;
-				const blocks = await this.getAddressBlocks(address, last_block, undefined, top_available_block);
-				console.log(`${this.network} contract ${address} blocks of missed txs since ${last_block}`, blocks);
+				console.log(`${this.network} contract ${address} blocks of missed txs since ${from_block}`, blocks);
 				for (let blockNumber of blocks) {
 					const count = await this.processPastEventsOnBridgeContract(contract, blockNumber, blockNumber);
 					if (!count)
 						console.log(`no CS events on contract ${address}@${this.network} in block ${blockNumber}`);
+				}
+			};
+			if (this.getAddressesBlocks && bridgeAddresses.length > 0) {
+				top_available_block = await this.#scanOrReuseBatchedBlocks(
+					bridgeAddresses,
+					last_block,
+					top_available_block,
+					addrs => [...new Set(addrs.flatMap(a => getEventTopics(this.#contractsByAddress[a], BRIDGE_EVENTS)))],
+					processBridgeBlocks,
+					startupScan
+				);
+			}
+			else {
+				for (let address of bridgeAddresses) {
+					const blocks = await this.getAddressBlocks(address, last_block, undefined, top_available_block);
+					await processBridgeBlocks(address, blocks, last_block);
 				}
 			}
 		}
@@ -1057,15 +1233,46 @@ class EvmChain {
 			cachedFirstChallengingPeriods[network] = {};
 
 		// we might miss some events if the provider doesn't send them
-		const catchupInterval = setInterval(() => this.catchup(), 12 * 3600 * 1000);
+		let bPeriodicCatchupInProgress = false;
+		let bDisconnected = false;
+		let periodicCatchupFailures = 0;
+		let periodicCatchupRetryTimeout = null;
+		const runPeriodicCatchup = async () => {
+			if (this.#bCatchingUp || bPeriodicCatchupInProgress || bDisconnected)
+				return;
+			clearTimeout(periodicCatchupRetryTimeout);
+			periodicCatchupRetryTimeout = null;
+			bPeriodicCatchupInProgress = true;
+			try {
+				await this.catchup();
+				periodicCatchupFailures = 0;
+			}
+			catch (e) {
+				if (bDisconnected)
+					return;
+				if (eventHandlerErrors.has(e) && !isRateLimitError(String(e)))
+					throw e;
+				periodicCatchupFailures++;
+				console.log(`periodic catchup on ${this.network} failed (${periodicCatchupFailures}/${MAX_PERIODIC_CATCHUP_FAILURES})`, e);
+				if (periodicCatchupFailures >= MAX_PERIODIC_CATCHUP_FAILURES) {
+					notifications.notifyAdmin(`periodic catchup on ${this.network} failed ${periodicCatchupFailures} times`, e && e.stack || String(e));
+					throw e;
+				}
+				periodicCatchupRetryTimeout = setTimeout(runPeriodicCatchup, PERIODIC_CATCHUP_RETRY_DELAY);
+			}
+			finally {
+				bPeriodicCatchupInProgress = false;
+			}
+		};
+		const catchupInterval = setInterval(runPeriodicCatchup, this.getCatchupInterval());
 
 		if (provider._websocket && !process.env.devnet) {
-			let closed = false;
 			const forgetAndEmitDisconnected = () => {
 				clearTimeout(scheduledReconnectTimeout);
+				clearTimeout(periodicCatchupRetryTimeout);
 				clearInterval(interval);
 				clearInterval(catchupInterval);
-				closed = true;
+				bDisconnected = true;
 				this.forget();
 				provider._websocket.removeAllListeners();
 				console.log(`will wait before emitting disconnection event on`, this.network);
@@ -1125,13 +1332,13 @@ class EvmChain {
 			provider._websocket.on('ping', () => console.log('ping', this.network));
 			provider._websocket.on('close', () => {
 				console.log('====== !!!!! websocket connection closed', this.network);
-				if (closed)
+				if (bDisconnected)
 					return console.log('close event: ws already closed', this.network);
 				forgetAndEmitDisconnected();
 			});
 			provider._websocket.on('error', (error) => {
 				console.log('====== !!!!! websocket error', this.network, error);
-				if (closed)
+				if (bDisconnected)
 					return console.log('error event: ws already closed', this.network);
 				closeSocket();
 				forgetAndEmitDisconnected();
@@ -1156,6 +1363,16 @@ function getBlockRanges(from_block, to_block, max_range) {
 	for (let start = from_block; start <= to_block; start += max_range)
 		ranges.push([start, Math.min(start + max_range - 1, to_block)]);
 	return ranges;
+}
+
+const FACTORY_EVENTS = ['NewExport', 'NewImport'];
+const ASSISTANT_FACTORY_EVENTS = ['NewExportAssistant', 'NewImportAssistant'];
+const BRIDGE_EVENTS = ['NewExpatriation', 'NewRepatriation', 'NewClaim', 'NewChallenge', 'FinishedClaim'];
+const factoryInterface = new ethers.utils.Interface(factoryJson.abi);
+const assistantFactoryInterface = new ethers.utils.Interface(assistantFactoryJson.abi);
+
+function getEventTopics(contract, events) {
+	return events.filter(e => contract.filters[e]).map(e => contract.filters[e]().topics[0]);
 }
 
 // same as the param but with `string` replaced by `bytes` so that invalid UTF-8 doesn't fail the decoding
@@ -1231,11 +1448,25 @@ async function processPastEvents(contract, filter, since_block, to_block, thisAr
 		catch (e) {
 			if (!thisArg || !thisArg.onEventDecodeError)
 				throw e;
-			await thisArg.onEventDecodeError(contract, e, event);
+			try {
+				await thisArg.onEventDecodeError(contract, e, event);
+			}
+			catch (handlerErr) {
+				if (handlerErr && typeof handlerErr === 'object')
+					eventHandlerErrors.add(handlerErr);
+				throw handlerErr;
+			}
 			continue;
 		}
 		args.push(event);
-		await handler.apply(thisArg, args);
+		try {
+			await handler.apply(thisArg, args);
+		}
+		catch (handlerErr) {
+			if (handlerErr && typeof handlerErr === 'object')
+				eventHandlerErrors.add(handlerErr);
+			throw handlerErr;
+		}
 	}
 	console.log('processPastEvents', network, contract.address, since_block, to_block, `found ${events.length} events`);
 	await wait(100);
