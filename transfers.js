@@ -673,7 +673,9 @@ async function handleChallenge(bridge, type, claim_num, address, stake_on, stake
 			throw Error(`null aa in challenge ${challenge_txid} on claim ${claim_num}`);
 		const assistant_aa = type === 'expatriation' ? import_assistant_aa : export_assistant_aa;
 		const api = networkApi[network];
-		const claim = await api.getClaim(bridge_aa, claim_num, false, false);
+		let claim = await api.getClaim(bridge_aa, claim_num, false, false);
+		if (!claim && network === 'Obyte')
+			claim = await api.getClaim(bridge_aa, claim_num, true, false);
 		console.log(`claim challenged in trigger ${challenge_txid}`, claim);
 		if (!claim) { // no claim at all or it's already finished
 			markResolved(network, deferral_key);
