@@ -40,9 +40,10 @@ class EvmChain {
 	#provider;
 	#wallet;
 	#contractsByAddress = {};
-	#bCatchingUp = true;
+	#bCatchingUp = false;
 	#last_caughtup_block;
 	#startupScan = null;
+	#startPeriodicCatchup;
 	#last_tx_ts = 0;
 	#bWaitForMined = false; // set to true for unreliable providers that might lose a transaction
 	#approved = {};
@@ -79,7 +80,7 @@ class EvmChain {
 	}
 
 	async updateLastBlock(last_block) {
-		if (this.#bCatchingUp) // we handle events out of order while catching up
+		if (this.#last_caughtup_block === undefined) // we handle events out of order while catching up
 			return;
 		// claims and challenges postponed in memory would be lost on restart if last_block moved past them
 		const deferred = transfers.getDeferred(this.network);
@@ -1158,10 +1159,20 @@ class EvmChain {
 
 	// called on start-up to handle missed transfers
 	async catchup() {
+		this.#startPeriodicCatchup();
+		this.#bCatchingUp = true;
+		try {
+			await this.#runCatchup();
+		}
+		finally {
+			this.#bCatchingUp = false;
+		}
+	}
+
+	async #runCatchup() {
 		console.log(`will catch up ${this.network}, last caught up block ${this.#last_caughtup_block}`);
 
 		const startupScan = !this.#last_caughtup_block ? this.#startupScan : null;
-		this.#startupScan = null;
 
 		// get events that are beyond the block range
 		const last_block = this.#last_caughtup_block || Math.max(await this.getLastBlock() - 100, 0);
@@ -1214,8 +1225,8 @@ class EvmChain {
 		const unlock = await mutex.lock(this.network + 'Event'); // take the last place in the queue after all real events
 		unlock();
 		console.log(`catching up ${this.network} done`);
-		this.#bCatchingUp = false;
 		this.#last_caughtup_block = Math.max(blockNumber - 100, 0);
+		this.#startupScan = null;
 		await this.updateLastBlock(blockNumber);
 	}
 
@@ -1233,16 +1244,14 @@ class EvmChain {
 			cachedFirstChallengingPeriods[network] = {};
 
 		// we might miss some events if the provider doesn't send them
-		let bPeriodicCatchupInProgress = false;
 		let bDisconnected = false;
 		let periodicCatchupFailures = 0;
 		let periodicCatchupRetryTimeout = null;
 		const runPeriodicCatchup = async () => {
-			if (this.#bCatchingUp || bPeriodicCatchupInProgress || bDisconnected)
+			if (this.#bCatchingUp || bDisconnected)
 				return;
 			clearTimeout(periodicCatchupRetryTimeout);
 			periodicCatchupRetryTimeout = null;
-			bPeriodicCatchupInProgress = true;
 			try {
 				await this.catchup();
 				periodicCatchupFailures = 0;
@@ -1260,11 +1269,12 @@ class EvmChain {
 				}
 				periodicCatchupRetryTimeout = setTimeout(runPeriodicCatchup, PERIODIC_CATCHUP_RETRY_DELAY);
 			}
-			finally {
-				bPeriodicCatchupInProgress = false;
-			}
 		};
-		const catchupInterval = setInterval(runPeriodicCatchup, this.getCatchupInterval());
+		let catchupInterval = null;
+		this.#startPeriodicCatchup = () => {
+			if (!catchupInterval && !bDisconnected)
+				catchupInterval = setInterval(runPeriodicCatchup, this.getCatchupInterval());
+		};
 
 		if (provider._websocket && !process.env.devnet) {
 			const forgetAndEmitDisconnected = () => {
@@ -1273,6 +1283,7 @@ class EvmChain {
 				clearInterval(interval);
 				clearInterval(catchupInterval);
 				bDisconnected = true;
+				this.#startupScan = null;
 				this.forget();
 				provider._websocket.removeAllListeners();
 				console.log(`will wait before emitting disconnection event on`, this.network);
