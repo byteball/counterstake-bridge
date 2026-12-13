@@ -12,7 +12,12 @@ const chat = require('./chat.js');
 const stats = require('./stats.js');
 const { isRateLimitError } = require('./utils.js');
 
-eventBus.on('headless_wallet_ready', async () => {
+eventBus.on('headless_wallet_ready', () => start().catch(e => {
+	console.error('startup failed', e, e && e.stack);
+	process.exit(1);
+}));
+
+async function start() {
 	await db_import.initDB();
 	await operator.start();
 	chat.start();
@@ -30,7 +35,7 @@ eventBus.on('headless_wallet_ready', async () => {
 		webserver.start();
 	if (conf.bTrackStats)
 		stats.start();
-});
+}
 
 process.on('unhandledRejection', up => {
 	console.error('unhandledRejection event', up, up.stack);
