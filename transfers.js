@@ -122,6 +122,48 @@ async function hadSuccessfulFraudulentClaims(bridge) {
 	return false;
 }
 
+// returns the reason why the transfer can never be claimed, or null if it looks fine or can't be checked yet
+function getTransferError(transfer, bridge) {
+	const { type, sender_address, dest_address, data, txid } = transfer;
+	const { bridge_id, import_aa, export_aa, home_network, foreign_network, home_asset_decimals, foreign_asset_decimals } = bridge;
+	let { amount, reward } = transfer;
+	if (typeof reward === 'number' && (!validationUtils.isInteger(reward) || Math.abs(reward) > constants.MAX_CAP))
+		return `invalid reward ${reward} in transfer ${txid} from ${sender_address} on bridge ${bridge_id}, will not claim`;
+	if (!import_aa || !export_aa) // decimals are not known yet
+		return null;
+	amount = BigNumber.from(amount);
+	reward = BigNumber.from(reward);
+	const dst_network = type === 'expatriation' ? foreign_network : home_network;
+	const src_asset_decimals = type === 'expatriation' ? home_asset_decimals : foreign_asset_decimals;
+	const dst_asset_decimals = type === 'expatriation' ? foreign_asset_decimals : home_asset_decimals;
+	const dst_amount = getDestAmount(amount, src_asset_decimals, dst_asset_decimals);
+	const dst_reward = getDestAmount(reward, src_asset_decimals, dst_asset_decimals);
+	// someone might send an amount with excessive precision such as 1.0000000000000001 ETH to a network with smaller precision, reject
+	if (!amountsMatch(amount, src_asset_decimals, dst_amount, dst_asset_decimals))
+		return `transfer ${txid} on bridge ${bridge_id} amounts do not match: src ${amount.toString()}/${src_asset_decimals} dst ${dst_amount.toString()}/${dst_asset_decimals}, will not claim`;
+	if (!amountsMatch(reward, src_asset_decimals, dst_reward, dst_asset_decimals))
+		return `transfer ${txid} on bridge ${bridge_id} rewards do not match: src ${reward.toString()}/${src_asset_decimals} dst ${dst_reward.toString()}/${dst_asset_decimals}, will not claim`;
+	// Obyte amounts are JS numbers capped at MAX_CAP, BigNumber.toNumber() would throw on larger values
+	if (dst_network === 'Obyte' && (dst_amount.gt(constants.MAX_CAP) || dst_reward.abs().gt(constants.MAX_CAP)))
+		return `transfer ${txid} on bridge ${bridge_id} dst amount ${dst_amount.toString()} or reward ${dst_reward.toString()} exceeds MAX_CAP, will not claim`;
+	// Oscript rounds numbers to 15 significant digits, such amounts can't be claimed exactly
+	if (dst_network === 'Obyte' && (toNumberOrNaN(dst_amount.toNumber()) !== dst_amount.toNumber() || toNumberOrNaN(dst_reward.toNumber()) !== dst_reward.toNumber()))
+		return `transfer ${txid} on bridge ${bridge_id} dst amount ${dst_amount.toString()} or reward ${dst_reward.toString()} has excessive precision for Oscript, will not claim`;
+	const dst_api = networkApi[dst_network];
+	if (!dst_api)
+		return null;
+	if (!dst_api.isValidAddress(dest_address))
+		return `invalid dest address ${safeToString(dest_address)} in transfer ${txid}, will not claim`;
+	if (data && !dst_api.isValidData(data))
+		return `invalid data ${data} in transfer ${txid}, will not claim`;
+	return null;
+}
+
+async function markTransferAsBad(transfer_id, msg) {
+	await db.query("UPDATE transfers SET is_bad=1 WHERE transfer_id=?", [transfer_id]);
+	return console.log(msg);
+}
+
 async function addTransfer(transfer, bRewritable) {
 	const { bridge_id, type, amount, reward, sender_address, dest_address, data, txid, txts } = transfer;
 	if (bRewritable) { // rewritable ledgers such as Ethereum
@@ -139,18 +181,25 @@ async function addTransfer(transfer, bRewritable) {
 	const res = await db.query("INSERT " + db.getIgnore() + " INTO transfers (bridge_id, type, amount, reward, sender_address, dest_address, data, txid, txts) VALUES (?,?, ?,?, ?,?,?, ?,?)", [bridge_id, type, amount.toString(), reward.toString(), sender_address, safeToString(dest_address), data, txid, txts]);
 	const bInserted = res.insertId && res.affectedRows;
 	console.log(bInserted ? `inserted transfer ${res.insertId}` : `duplicate transfer`);
+	let bBad = false;
 	if (bInserted) {
 		transfer.transfer_id = res.insertId;
 		// check that the numbers were inserted correctly
 		const [t] = await db.query("SELECT amount, reward FROM transfers WHERE transfer_id=?", [res.insertId]);
 		if (t.amount !== amount.toString() || t.reward !== reward.toString())
 			throw Error(`number mismatch: tried to insert ${amount.toString()}, ${reward.toString()} but inserted ${t.amount}, ${t.reward}`);
+		// must be done before a claim can match the transfer, even while catching up
+		const error = getTransferError(transfer, await getBridge(bridge_id));
+		if (error) {
+			bBad = true;
+			await markTransferAsBad(res.insertId, error);
+		}
 	}
 	console.log(`emitting txid`, txid);
 	eventBus.emit(txid);
 	if (bCatchingUp)
 		return console.log(`will not try to claim transfer ${txid} as we are still catching up`);
-	if (bInserted)
+	if (bInserted && !bBad)
 		await handleTransfer(transfer);
 }
 
@@ -158,18 +207,15 @@ async function handleTransfer(transfer) {
 	const { bridge_id, type, sender_address, dest_address, data, txid, txts, transfer_id } = transfer;
 	let { amount, reward } = transfer;
 
-	async function markAsBad(msg) {
-		await db.query("UPDATE transfers SET is_bad=1 WHERE transfer_id=?", [transfer_id]);
-		return console.log(msg);
-	}
-
-	if (typeof reward === 'number' && (!validationUtils.isInteger(reward) || Math.abs(reward) > constants.MAX_CAP))
-		return markAsBad(`invalid reward ${reward} in transfer ${txid} from ${sender_address} on bridge ${bridge_id}, will not claim`);
+	const bridge = await getBridge(bridge_id);
+	// already checked in addTransfer unless the bridge was incomplete then
+	const error = getTransferError(transfer, bridge);
+	if (error)
+		return markTransferAsBad(transfer_id, error);
 	if (!BigNumber.isBigNumber(amount))
 		amount = BigNumber.from(amount);
 	if (!BigNumber.isBigNumber(reward))
 		reward = BigNumber.from(reward);
-	const bridge = await getBridge(bridge_id);
 	if (!isBridgeApproved(bridge))
 		return console.log(`will not claim transfer ${txid} on unapproved bridge ${bridge_id}`);
 	const { export_aa, import_aa, export_assistant_aa, import_assistant_aa, home_asset, foreign_asset, stake_asset, home_network, foreign_network, home_asset_decimals, foreign_asset_decimals, home_symbol, foreign_symbol } = bridge;
@@ -190,29 +236,12 @@ async function handleTransfer(transfer) {
 	const dst_asset_decimals = type === 'expatriation' ? foreign_asset_decimals : home_asset_decimals;
 	const dst_amount = getDestAmount(amount, src_asset_decimals, dst_asset_decimals);
 	const dst_reward = getDestAmount(reward, src_asset_decimals, dst_asset_decimals);
-	// someone might send an amount with excessive precision such as 1.0000000000000001 ETH to a network with smaller precision, reject
-	if (!amountsMatch(amount, src_asset_decimals, dst_amount, dst_asset_decimals))
-		return markAsBad(`transfer ${txid} on bridge ${bridge_id} amounts do not match: src ${amount.toString()}/${src_asset_decimals} dst ${dst_amount.toString()}/${dst_asset_decimals}, will not claim`);
-	if (!amountsMatch(reward, src_asset_decimals, dst_reward, dst_asset_decimals))
-		return markAsBad(`transfer ${txid} on bridge ${bridge_id} rewards do not match: src ${reward.toString()}/${src_asset_decimals} dst ${dst_reward.toString()}/${dst_asset_decimals}, will not claim`);
-	// Obyte amounts are JS numbers capped at MAX_CAP, BigNumber.toNumber() would throw on larger values
-	if (dst_network === 'Obyte' && (dst_amount.gt(constants.MAX_CAP) || dst_reward.abs().gt(constants.MAX_CAP)))
-		return markAsBad(`transfer ${txid} on bridge ${bridge_id} dst amount ${dst_amount.toString()} or reward ${dst_reward.toString()} exceeds MAX_CAP, will not claim`);
-	// Oscript rounds numbers to 15 significant digits, such amounts can't be claimed exactly
-	if (dst_network === 'Obyte' && (toNumberOrNaN(dst_amount.toNumber()) !== dst_amount.toNumber() || toNumberOrNaN(dst_reward.toNumber()) !== dst_reward.toNumber()))
-		return markAsBad(`transfer ${txid} on bridge ${bridge_id} dst amount ${dst_amount.toString()} or reward ${dst_reward.toString()} has excessive precision for Oscript, will not claim`);
 	const fDstAmount = parseFloat(dst_amount.toString()) / 10 ** dst_asset_decimals;
 	const fDstReward = parseFloat(dst_reward.toString()) / 10 ** dst_asset_decimals;
 	const src_api = networkApi[src_network];
 	const dst_api = networkApi[dst_network];
 	if (!dst_api && conf['disable' + dst_network])
 		return console.log(`${dst_network} disabled, will not claim transfer ${txid}`);
-
-	if (!dst_api.isValidAddress(dest_address))
-		return markAsBad(`invalid dest address ${safeToString(dest_address)} in transfer ${txid}, will not claim`);
-
-	if (data && !dst_api.isValidData(data))
-		return markAsBad(`invalid data ${data} in transfer ${txid}, will not claim`);
 
 	const bThirdPartyClaiming = !dst_api.isMyAddress(dest_address);
 	if (!conf.bClaimForOthers && bThirdPartyClaiming)
