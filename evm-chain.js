@@ -665,7 +665,8 @@ class EvmChain {
 		try {
 			const bridge = await transfers.getBridgeByAddress(event.address, true);
 			const type = getType(event.address, bridge);
-			await transfers.handleNewClaim(bridge, type, claim_num, sender_address, recipient_address, author_address, data, amount, reward, stake, txid, txts, event.transactionHash, true);
+			const claim_txts = await this.getBlockTimestamp(event.blockHash);
+			await transfers.handleNewClaim(bridge, type, claim_num, sender_address, recipient_address, author_address, data, amount, reward, stake, txid, txts, event.transactionHash, true, claim_txts);
 		}
 		finally {
 			unlock();
@@ -722,7 +723,8 @@ class EvmChain {
 			const type = getType(event.address, bridge);
 			const dest_address = recipient_address;
 			const claimant_address = author_address;
-			await transfers.handleNewClaim(bridge, type, claim_num, sender_address, dest_address, claimant_address, data, amount, reward, stake, txid, txts, event.transactionHash);
+			const claim_txts = await this.getBlockTimestamp(event.blockHash);
+			await transfers.handleNewClaim(bridge, type, claim_num, sender_address, dest_address, claimant_address, data, amount, reward, stake, txid, txts, event.transactionHash, false, claim_txts);
 		//	await this.updateLastBlock(event.blockNumber);
 		}
 		finally {
@@ -746,7 +748,8 @@ class EvmChain {
 				throw Error(`no receipt for tx ${event.transactionHash}`);
 			const prev_count = receipt.logs.filter(log => log.address === event.address && log.topics[0] === event.topics[0] && log.logIndex < event.logIndex).length;
 			const challenge_txid = prev_count === 0 ? event.transactionHash : event.transactionHash + '-' + (prev_count + 1);
-			await transfers.handleChallenge(bridge, type, claim_num, author_address, outcome ? 'yes' : 'no', stake, challenge_txid);
+			const challenge_txts = await this.getBlockTimestamp(event.blockHash);
+			await transfers.handleChallenge(bridge, type, claim_num, author_address, outcome ? 'yes' : 'no', stake, challenge_txid, challenge_txts);
 		//	await this.updateLastBlock(event.blockNumber);
 		}
 		finally {
